@@ -1,0 +1,7 @@
+/target
+entries.jsonl
+settings.json
+*.log
+diag.txt
+buttons.txt
+*.bak

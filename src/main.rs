@@ -1,0 +1,1489 @@
+#![windows_subsystem = "windows"]
+
+mod crm;
+mod settings;
+mod tray;
+mod web;
+mod win;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use chrono::{Duration, Local, NaiveDate};
+use eframe::egui;
+use egui::{Color32, Sense, Vec2};
+use settings::Settings;
+
+const PANEL: Vec2 = Vec2::new(380.0, 540.0);
+const SETTINGS: Vec2 = Vec2::new(400.0, 720.0);
+const HEAD: f32 = 30.0;
+const DB_FILE: &str = "entries.jsonl";
+
+/// Путь к файлу записей — рядом с EXE, независимо от текущего каталога.
+fn db() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(DB_FILE)))
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| DB_FILE.to_string())
+}
+const TIME_BAND: f32 = 24.0;
+/// Полоса над кругляшом: сумма записанных часов.
+const SUM_BAND: f32 = 22.0;
+
+const BG: Color32 = Color32::from_rgb(28, 32, 38);
+const CIRCLE: Color32 = Color32::from_rgb(38, 50, 56);
+const RUNNING: Color32 = Color32::from_rgb(46, 125, 50);
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct Entry {
+    #[serde(default)]
+    id: u64,
+    started: String,
+    minutes: i64,
+    tag: String,
+    what: String,
+    source: String,
+    /// к какой карточке CRM отнести (id карточки), пусто — без привязки
+    #[serde(default)]
+    crm_card: String,
+    /// к какой задаче карточки (id пункта items)
+    #[serde(default)]
+    crm_item: String,
+}
+
+fn export_csv(year: i32, month: u32) -> Result<String, String> {
+    let prefix = format!("{year}-{month:02}");
+    let rows: Vec<Entry> = load()
+        .into_iter()
+        .filter(|e| e.started.starts_with(&prefix))
+        .collect();
+    if rows.is_empty() {
+        return Err(format!("нет записей за {prefix}"));
+    }
+    let mut s = String::from("дата;время;тег;минуты;часы;что делал\n");
+    let mut sum = 0i64;
+    for e in &rows {
+        s.push_str(&format!(
+            "{};{};{};{};{:.2};{}\n",
+            &e.started[0..10],
+            &e.started[11..],
+            e.tag,
+            e.minutes,
+            e.minutes as f64 / 60.0,
+            e.what
+        ));
+        sum += e.minutes;
+    }
+    s.push_str(&format!(";;;;{:.2};\n", sum as f64 / 60.0));
+    let path = format!("zadolbayka-{prefix}.csv");
+    std::fs::write(&path, s).map_err(|e| format!("не записалось: {e}"))?;
+    Ok(path)
+}
+
+fn export_md(year: i32, month: u32) -> Result<String, String> {
+    let prefix = format!("{year}-{month:02}");
+    let rows: Vec<Entry> = load()
+        .into_iter()
+        .filter(|e| e.started.starts_with(&prefix))
+        .collect();
+    if rows.is_empty() {
+        return Err(format!("нет записей за {prefix}"));
+    }
+    let mut by_tag: std::collections::BTreeMap<String, i64> = Default::default();
+    for e in &rows {
+        *by_tag.entry(e.tag.clone()).or_insert(0) += e.minutes;
+    }
+    let mut s = format!("# Задолбайка — {prefix}\n\n");
+    s.push_str("| Дата | Время | Тег | Мин | Что делал |\n|---|---|---|---|---|\n");
+    for e in &rows {
+        s.push_str(&format!(
+            "| {} | {} | {} | {} | {} |\n",
+            &e.started[0..10],
+            &e.started[11..],
+            e.tag,
+            e.minutes,
+            e.what
+        ));
+    }
+    s.push_str("\n## Итого по тегам\n\n| Тег | Часы |\n|---|---|\n");
+    let mut sum = 0;
+    for (t, m) in &by_tag {
+        s.push_str(&format!("| {t} | {:.2} |\n", *m as f64 / 60.0));
+        sum += m;
+    }
+    s.push_str(&format!("| **Всего** | **{:.2}** |\n", sum as f64 / 60.0));
+    let path = format!("zadolbayka-{prefix}.md");
+    std::fs::write(&path, s).map_err(|e| format!("не записалось: {e}"))?;
+    Ok(path)
+}
+
+fn new_id() -> u64 {
+    Local::now().timestamp_millis() as u64
+}
+
+/// Подсказки клиентов по введённому началу. Жёсткого списка нет:
+/// пользователь может написать любого нового клиента.
+fn match_clients(list: &[String], query: &str) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    list.iter()
+        .filter(|c| c.to_lowercase().contains(&q) && c.to_lowercase() != q)
+        .take(6)
+        .cloned()
+        .collect()
+}
+
+/// Собирает факт часов по задачам CRM из записей.
+/// Часы складываются: задача может делаться в несколько приходов.
+fn build_facts(entries: &[Entry]) -> Vec<crm::Fact> {
+    let mut groups: std::collections::BTreeMap<(String, String), (f64, Vec<serde_json::Value>)> =
+        Default::default();
+    for e in entries {
+        if e.crm_card.is_empty() || e.crm_item.is_empty() {
+            continue;
+        }
+        let key = (e.crm_card.clone(), e.crm_item.clone());
+        let g = groups.entry(key).or_insert((0.0, Vec::new()));
+        g.0 += e.minutes as f64 / 60.0;
+        g.1.push(serde_json::json!({
+            "entry_id": e.id,
+            "date": e.started,
+            "hours": (e.minutes as f64 / 60.0 * 100.0).round() / 100.0,
+            "note": e.what
+        }));
+    }
+    groups
+        .into_iter()
+        .map(|((card_id, item_id), (hours, log))| crm::Fact {
+            card_id,
+            item_id,
+            hours,
+            log,
+        })
+        .collect()
+}
+
+fn load() -> Vec<Entry> {
+    let Ok(text) = std::fs::read_to_string(db()) else {
+        return Vec::new();
+    };
+    let mut v: Vec<Entry> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Entry>(l).ok())
+        .collect();
+    // записи старого формата без id получают номер при первом чтении
+    let mut need_rewrite = false;
+    for e in v.iter_mut() {
+        if e.id == 0 {
+            e.id = new_id() + e.minutes as u64;
+            need_rewrite = true;
+        }
+    }
+    if need_rewrite {
+        save_all(&v);
+    }
+    v
+}
+
+fn save_all(v: &[Entry]) {
+    let mut text = String::new();
+    for e in v {
+        if let Ok(s) = serde_json::to_string(e) {
+            text.push_str(&s);
+            text.push('\n');
+        }
+    }
+    let tmp = format!("{}.tmp", db());
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, db());
+    }
+}
+
+fn append(e: &Entry) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(db())
+    {
+        let _ = writeln!(f, "{}", serde_json::to_string(e).unwrap_or_default());
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let st = Settings::load();
+
+    // Служебный режим: только выгрузить факт часов в канбан, без окна.
+    // Нужен для проверки и для запуска синка руками из консоли.
+    if std::env::args().any(|a| a == "--sync") {
+        let Some(path) = st.crm_path.clone() else {
+            println!("в настройках не указан файл канбана");
+            return Ok(());
+        };
+        let entries = load();
+        let facts = build_facts(&entries);
+        if facts.is_empty() {
+            println!("нет записей, привязанных к задачам канбана");
+            return Ok(());
+        }
+        match crm::write_facts(std::path::Path::new(&path), &facts, 3) {
+            Ok((n, msg)) => println!("выгружено задач: {n}. {msg}"),
+            Err(e) => println!("ошибка записи: {e}"),
+        }
+        return Ok(());
+    }
+
+    let size = Vec2::new(st.badge_size, st.badge_size);
+
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size(size)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_resizable(false)
+            .with_position([1180.0, 220.0])
+            .with_title("Задолбайка"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Задолбайка",
+        opts,
+        Box::new(move |cc| {
+            let mut v = egui::Visuals::dark();
+            v.panel_fill = Color32::TRANSPARENT;
+            v.window_fill = Color32::TRANSPARENT;
+            cc.egui_ctx.set_visuals(v);
+            let _ = st.apply_autostart();
+            Ok(Box::new(App::new(cc, st)))
+        }),
+    )
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum View {
+    Badge,
+    Panel,
+    Settings,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Period {
+    Today,
+    Week,
+    Month,
+}
+
+impl Period {
+    fn name(self) -> &'static str {
+        match self {
+            Period::Today => "Сегодня",
+            Period::Week => "Неделя",
+            Period::Month => "Месяц",
+        }
+    }
+}
+
+struct App {
+    st: Settings,
+    view: View,
+    period: Period,
+    running: Option<Instant>,
+    tag: String,
+    what: String,
+    minutes: i64,
+    edit_id: Option<u64>,
+    edit_started: String,
+    rows: Vec<Entry>,
+    total: i64,
+    first: bool,
+    hwnd: usize,
+    last_size: Vec2,
+    avatar: Option<egui::TextureHandle>,
+    avatar_src: (f32, f32),
+    _tray: Option<tray::Tray>,
+    pending: Arc<Mutex<Vec<String>>>,
+    note: String,
+    exp_year: i32,
+    exp_month: u32,
+    crm: crm::Crm,
+    crm_stamp: Option<std::time::SystemTime>,
+    crm_tick: Instant,
+    sel_card: String,
+    sel_item: String,
+    web_crm: Arc<Mutex<PathBuf>>,
+    web_html: Arc<Mutex<PathBuf>>,
+    web_port: u16,
+    /// Текст суммы часов для полосы над кругляшом.
+    sum_text: String,
+    /// Когда сумма пересчитывалась — чтобы не читать файл каждый кадр.
+    sum_tick: Instant,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, st: Settings) -> Self {
+        let (tray_icon, pending) = tray::install(cc.egui_ctx.clone());
+        let now = Local::now();
+
+        // пути для встроенного сервера канбана: по умолчанию — рядом с EXE
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let crm_file = st
+            .crm_path
+            .clone()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| exe_dir.join("канбан-клиенты.json"));
+        let html_file = st
+            .html_path
+            .clone()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| exe_dir.join("Канбан клиентов.html"));
+        let web_crm = Arc::new(Mutex::new(crm_file));
+        let web_html = Arc::new(Mutex::new(html_file));
+        let mut note = String::new();
+        let web_port = match web::start(web::Ctx {
+            crm: web_crm.clone(),
+            html: web_html.clone(),
+        }) {
+            Ok(p) => p,
+            Err(e) => {
+                note = format!("Сервер канбана не поднялся: {e}");
+                0
+            }
+        };
+
+        let mut a = Self {
+            st,
+            view: if std::env::var("ZDB_VIEW").ok().as_deref() == Some("settings") {
+                View::Settings
+            } else {
+                View::Badge
+            },
+            period: Period::Today,
+            running: None,
+            tag: String::new(),
+            what: String::new(),
+            minutes: 30,
+            edit_id: None,
+            edit_started: String::new(),
+            rows: Vec::new(),
+            total: 0,
+            first: true,
+            hwnd: 0,
+            last_size: Vec2::ZERO,
+            avatar: None,
+            avatar_src: (1.0, 1.0),
+            _tray: tray_icon,
+            pending,
+            note,
+            exp_year: chrono::Datelike::year(&now),
+            exp_month: chrono::Datelike::month(&now),
+            crm: crm::Crm::default(),
+            crm_stamp: None,
+            crm_tick: Instant::now(),
+            sel_card: String::new(),
+            sel_item: String::new(),
+            web_crm,
+            web_html,
+            web_port,
+            sum_text: String::new(),
+            sum_tick: Instant::now(),
+        };
+        a.refresh();
+        a.refresh_crm();
+        // отладочный запуск сразу в нужном окне: ZDB_VIEW=settings|panel
+        if let Ok(v) = std::env::var("ZDB_VIEW") {
+            match v.as_str() {
+                "settings" => a.view = View::Settings,
+                "panel" => a.view = View::Panel,
+                _ => {}
+            }
+        }
+        // размер окна считаем один раз здесь: у плашки сверху бывает полоса суммы
+        let ctx0 = cc.egui_ctx.clone();
+        let v = a.view;
+        a.set_view(&ctx0, v);
+        a
+    }
+
+    fn refresh(&mut self) {
+        let today = Local::now().date_naive();
+        let from = match self.period {
+            Period::Today => today,
+            Period::Week => today - Duration::days(6),
+            Period::Month => NaiveDate::from_ymd_opt(
+                chrono::Datelike::year(&today),
+                chrono::Datelike::month(&today),
+                1,
+            )
+            .unwrap_or(today),
+        };
+        let today_s = today.format("%Y-%m-%d").to_string();
+        let from_s = from.format("%Y-%m-%d").to_string();
+        self.rows = load()
+            .into_iter()
+            .filter(|e| {
+                let d = e.started.get(0..10).unwrap_or("");
+                d <= today_s.as_str() && d >= from_s.as_str()
+            })
+            .collect();
+        self.rows.sort_by(|a, b| b.started.cmp(&a.started));
+        self.total = self.rows.iter().map(|e| e.minutes).sum();
+        self.recalc_sum();
+    }
+
+    /// Сумма записанных часов для полосы над кругляшом:
+    /// либо за сегодня, либо с указанной даты по сейчас.
+    fn recalc_sum(&mut self) {
+        if !self.st.sum_show {
+            self.sum_text.clear();
+            self.sum_tick = Instant::now();
+            return;
+        }
+        let today = Local::now().date_naive();
+        let from = if self.st.sum_mode == "since" {
+            NaiveDate::parse_from_str(self.st.sum_since.trim(), "%Y-%m-%d").unwrap_or(today)
+        } else {
+            today
+        };
+        let from_s = from.format("%Y-%m-%d").to_string();
+        let today_s = today.format("%Y-%m-%d").to_string();
+        let mins: i64 = load()
+            .iter()
+            .filter(|e| {
+                let d = e.started.get(0..10).unwrap_or("");
+                d >= from_s.as_str() && d <= today_s.as_str()
+            })
+            .map(|e| e.minutes)
+            .sum();
+        // формат «Ч:ММ» — коротко и однозначно в узкой плашке
+        self.sum_text = format!("{}:{:02} ч", mins / 60, mins % 60);
+        self.sum_tick = Instant::now();
+    }
+
+    /// Высота полосы сверху: она есть всегда, когда сумма включена,
+    /// чтобы окно не прыгало при смене числа.
+    fn top_band(&self) -> f32 {
+        if self.st.sum_show {
+            SUM_BAND
+        } else {
+            0.0
+        }
+    }
+
+    /// Сторож файла CRM: перечитывает, когда файл изменился снаружи.
+    fn refresh_crm(&mut self) {
+        let Some(p) = self.st.crm_path.clone() else {
+            return;
+        };
+        let path = std::path::PathBuf::from(&p);
+        let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if stamp.is_some() && stamp == self.crm_stamp {
+            return;
+        }
+        self.crm_stamp = stamp;
+        match crm::read(&path) {
+            Ok(c) => self.crm = c,
+            Err(e) => self.note = e,
+        }
+    }
+
+    /// Вливает накопленный факт часов в файл CRM: каждая задача получает
+    /// сумму по всем записям и журнал приходов. Часы складываются, а не
+    /// перезаписываются: сумма считается заново по нашим записям.
+    fn sync_crm(&mut self) -> Result<String, String> {
+        let Some(p) = self.st.crm_path.clone() else {
+            return Err("файл CRM не выбран в настройках".into());
+        };
+        let path = std::path::PathBuf::from(&p);
+        let all = load();
+        let facts = build_facts(&all);
+        if facts.is_empty() {
+            return Err("нет записей, привязанных к задачам CRM".into());
+        }
+
+        let res = crm::write_facts(&path, &facts, 3);
+        self.crm_stamp = None;
+        self.refresh_crm();
+        res.map(|(n, msg)| format!("{msg} (записей в журнале: {n})"))
+    }
+
+    fn commit(&mut self, ctx: &egui::Context) {
+        if let Some(id) = self.edit_id {
+            let mut all = load();
+            for e in all.iter_mut() {
+                if e.id == id {
+                    e.minutes = self.minutes;
+                    e.tag = if self.tag.trim().is_empty() {
+                        "без тега".into()
+                    } else {
+                        self.tag.trim().to_string()
+                    };
+                    e.what = self.what.trim().to_string();
+                    e.crm_card = self.sel_card.clone();
+                    e.crm_item = self.sel_item.clone();
+                }
+            }
+            save_all(&all);
+        } else {
+            if self.tag.trim().is_empty() {
+                self.tag = "без тега".into();
+            }
+            let start = Local::now() - Duration::minutes(self.minutes);
+            append(&Entry {
+                id: new_id(),
+                started: start.format("%Y-%m-%d %H:%M").to_string(),
+                minutes: self.minutes,
+                tag: self.tag.trim().to_string(),
+                what: self.what.trim().to_string(),
+                source: "manual".into(),
+                crm_card: self.sel_card.clone(),
+                crm_item: self.sel_item.clone(),
+            });
+        }
+        self.what.clear();
+        self.edit_id = None;
+        self.refresh();
+        if let Some(p) = self.st.crm_path.clone() {
+            if !p.is_empty() {
+                if let Err(e) = self.sync_crm() {
+                    self.note = e;
+                }
+            }
+        }
+        self.set_view(ctx, View::Badge);
+    }
+
+    fn delete_current(&mut self, ctx: &egui::Context) {
+        if let Some(id) = self.edit_id {
+            let all: Vec<Entry> = load().into_iter().filter(|e| e.id != id).collect();
+            save_all(&all);
+        }
+        self.what.clear();
+        self.edit_id = None;
+        self.refresh();
+        self.set_view(ctx, View::Badge);
+    }
+
+    fn start_edit(&mut self, ctx: &egui::Context, e: &Entry) {
+        self.edit_id = Some(e.id);
+        self.edit_started = e.started.clone();
+        self.minutes = e.minutes;
+        self.tag = e.tag.clone();
+        self.what = e.what.clone();
+        self.sel_card = e.crm_card.clone();
+        self.sel_item = e.crm_item.clone();
+        self.set_view(ctx, View::Panel);
+    }
+
+    fn set_view(&mut self, ctx: &egui::Context, v: View) {
+        self.view = v;
+        let size = match v {
+            View::Badge => self.badge_size(),
+            View::Panel => PANEL,
+            View::Settings => SETTINGS,
+        };
+        self.last_size = Vec2::ZERO;
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+    }
+
+    fn badge_size(&self) -> Vec2 {
+        let d = self.st.badge_size;
+        let top = self.top_band();
+        let bottom = if self.running.is_some() && self.st.time_under {
+            TIME_BAND
+        } else {
+            0.0
+        };
+        Vec2::new(d, d + top + bottom)
+    }
+
+    fn fmt_elapsed(secs: u64) -> String {
+        if secs >= 3600 {
+            format!(
+                "{}:{:02}:{:02}",
+                secs / 3600,
+                (secs % 3600) / 60,
+                secs % 60
+            )
+        } else {
+            format!("{:02}:{:02}", secs / 60, secs % 60)
+        }
+    }
+
+    fn start_timer(&mut self, ctx: &egui::Context) {
+        self.running = Some(Instant::now());
+        self.edit_id = None;
+        self.what.clear();
+        let size = self.badge_size();
+        self.last_size = Vec2::ZERO;
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+    }
+
+    /// Стоп и форма: минуты посчитаны, остаётся написать, что делал.
+    fn stop_timer(&mut self, ctx: &egui::Context) {
+        if let Some(t) = self.running.take() {
+            let secs = t.elapsed().as_secs();
+            self.minutes = ((secs + 30) / 60).max(1) as i64;
+        }
+        self.edit_id = None;
+        self.set_view(ctx, View::Panel);
+    }
+
+    fn ensure_avatar(&mut self, ctx: &egui::Context) {
+        if self.avatar.is_some() {
+            return;
+        }
+        let Some(path) = self.st.avatar.clone() else {
+            return;
+        };
+        if let Ok(img) = image::open(&path) {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let ci = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            self.avatar = Some(ctx.load_texture("avatar", ci, egui::TextureOptions::LINEAR));
+            self.avatar_src = (w as f32, h as f32);
+        }
+    }
+
+    fn handle_menu(&mut self, ctx: &egui::Context) {
+        let ids: Vec<String> = {
+            let mut g = self.pending.lock().unwrap();
+            std::mem::take(&mut *g)
+        };
+        for id in ids {
+            match id.as_str() {
+                "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                "settings" => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    self.set_view(ctx, View::Settings);
+                }
+                "open" => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    self.edit_id = None;
+                    self.set_view(ctx, View::Panel);
+                }
+                "kanban" => {
+                    if self.web_port == 0 {
+                        self.note = "Сервер канбана не поднялся".into();
+                    } else {
+                        let url = format!("http://127.0.0.1:{}/", self.web_port);
+                        let _ = std::process::Command::new("cmd")
+                            .args(["/C", "start", "", &url])
+                            .spawn();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn diag_once(&mut self, frame: &eframe::Frame) {
+        if !self.first {
+            return;
+        }
+        self.first = false;
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(h) = frame.window_handle() {
+            if let RawWindowHandle::Win32(w) = h.as_raw() {
+                self.hwnd = w.hwnd.get() as usize;
+                let h = win::make(w.hwnd.get() as *mut core::ffi::c_void);
+                win::no_shadow(h);
+            }
+        }
+    }
+
+    fn paint_avatar(&self, painter: &egui::Painter, center: egui::Pos2, r: f32) {
+        let Some(tex) = &self.avatar else {
+            return;
+        };
+        let (w, h) = self.avatar_src;
+        let m = w.min(h);
+        let uw = 0.5 * m / w.max(1.0);
+        let uh = 0.5 * m / h.max(1.0);
+        let n = 64usize;
+        let mut mesh = egui::Mesh::with_texture(tex.id());
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: center,
+            uv: egui::pos2(0.5, 0.5),
+            color: Color32::WHITE,
+        });
+        for i in 0..=n {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            let (s, c) = a.sin_cos();
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: center + egui::vec2(c, s) * r,
+                uv: egui::pos2(0.5 + uw * c, 0.5 + uh * s),
+                color: Color32::WHITE,
+            });
+        }
+        for i in 1..=n as u32 {
+            mesh.indices.extend([0, i, i + 1]);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+    }
+
+    fn badge(&mut self, ui: &mut egui::Ui) {
+        let full = ui.max_rect();
+        let d = self.st.badge_size;
+        let top = self.top_band();
+        let circle =
+            egui::Rect::from_min_size(full.min + egui::vec2(0.0, top), egui::vec2(d, d));
+        let center = circle.center();
+        let r = d * 0.5 - 1.0;
+        let resp = ui.interact(circle, ui.scope_id().with("badge"), Sense::click_and_drag());
+
+        let running_secs = self.running.map(|t| t.elapsed().as_secs());
+        let fill = if running_secs.is_some() { RUNNING } else { CIRCLE };
+
+        // полоса сверху: сколько часов записано за выбранный период
+        if top > 0.0 {
+            let txt = if self.sum_text.is_empty() {
+                "0:00 ч".to_string()
+            } else {
+                self.sum_text.clone()
+            };
+            let tp = egui::pos2(full.min.x + d * 0.5, full.min.y + top * 0.5);
+            let plate = egui::Rect::from_center_size(tp, egui::vec2(d, top - 2.0));
+            ui.painter()
+                .rect_filled(plate, 6.0, Color32::from_black_alpha(195));
+            ui.painter().text(
+                tp,
+                egui::Align2::CENTER_CENTER,
+                txt,
+                egui::FontId::proportional(13.0),
+                Color32::WHITE,
+            );
+        }
+
+        ui.painter().circle_filled(center, r, fill);
+        if self.avatar.is_some() {
+            self.paint_avatar(ui.painter(), center, r);
+        }
+
+        match running_secs {
+            Some(secs) => {
+                let txt = Self::fmt_elapsed(secs);
+                let under = self.st.time_under && full.height() > d + 2.0;
+                if under {
+                    let tp = egui::pos2(center.x, d + 12.0);
+                    let plate = egui::Rect::from_center_size(tp, egui::vec2(70.0, 20.0));
+                    ui.painter()
+                        .rect_filled(plate, 6.0, Color32::from_black_alpha(185));
+                    ui.painter().text(
+                        tp,
+                        egui::Align2::CENTER_CENTER,
+                        txt,
+                        egui::FontId::proportional(15.0),
+                        Color32::WHITE,
+                    );
+                } else {
+                    let (pos, size) = if self.avatar.is_some() {
+                        (egui::pos2(center.x, center.y + r * 0.55), r * 0.30)
+                    } else {
+                        (center, r * 0.42)
+                    };
+                    ui.painter().text(
+                        pos,
+                        egui::Align2::CENTER_CENTER,
+                        txt,
+                        egui::FontId::proportional(size),
+                        Color32::WHITE,
+                    );
+                }
+            }
+            None => {
+                if self.avatar.is_none() {
+                    ui.painter().text(
+                        center,
+                        egui::Align2::CENTER_CENTER,
+                        format!("{}м", self.total),
+                        egui::FontId::proportional(r * 0.42),
+                        Color32::WHITE,
+                    );
+                }
+            }
+        }
+
+        if resp.dragged() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        } else if resp.clicked() || resp.secondary_clicked() {
+            if self.running.is_some() {
+                self.stop_timer(ui.ctx());
+            } else if resp.clicked() {
+                self.start_timer(ui.ctx());
+            } else {
+                self.edit_id = None;
+                self.set_view(ui.ctx(), View::Panel);
+            }
+        }
+    }
+
+    fn shell(ui: &mut egui::Ui, id: &'static str) -> egui::Rect {
+        let full = ui.max_rect();
+        ui.painter().rect_filled(full.expand(2.0), 0.0, BG);
+        let head = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), HEAD));
+        let drag = ui.interact(head, ui.scope_id().with(id), Sense::drag());
+        if drag.dragged() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        full
+    }
+
+    fn panel(&mut self, ui: &mut egui::Ui) {
+        let mut close = false;
+        let mut commit = false;
+        let mut del = false;
+        let mut open_edit: Option<Entry> = None;
+        Self::shell(ui, "head1");
+
+        let editing = self.edit_id.is_some();
+        egui::Frame::NONE
+            .fill(BG)
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.spacing_mut().text_edit_width = ui.available_width();
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                ui.horizontal(|ui| {
+                    let title = if editing { "Правка записи" } else { "Запись" };
+                    ui.heading(title);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("X").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.separator();
+
+                if editing {
+                    ui.label(format!("Начало: {}", self.edit_started));
+                    ui.add_space(2.0);
+                }
+
+                ui.label("Тег / клиент:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.tag)
+                        .desired_width(ui.available_width()),
+                );
+
+                // ---- подсказки клиентов из мини-CRM ----
+                // Список не жёсткий: пишешь что угодно, совпадения предлагаются.
+                if !self.crm.companies.is_empty() && !self.tag.trim().is_empty() {
+                    let hits = match_clients(&self.crm.companies, &self.tag);
+                    if !hits.is_empty() {
+                        let mut picked: Option<String> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for h in &hits {
+                                if ui.small_button(h).clicked() {
+                                    picked = Some(h.clone());
+                                }
+                            }
+                        });
+                        if let Some(p) = picked {
+                            self.tag = p;
+                            self.sel_card.clear();
+                            self.sel_item.clear();
+                        }
+                    }
+                }
+
+                let cards: Vec<crm::Card> =
+                    self.crm.cards_of(&self.tag).into_iter().cloned().collect();
+                if !cards.is_empty() {
+                    if self.sel_card.is_empty()
+                        || !cards.iter().any(|c| c.id == self.sel_card)
+                    {
+                        self.sel_card = cards[0].id.clone();
+                        self.sel_item.clear();
+                    }
+                    let card = cards
+                        .iter()
+                        .find(|c| c.id == self.sel_card)
+                        .cloned()
+                        .unwrap();
+                    let mut new_item: Option<String> = None;
+                    let mut new_card: Option<String> = None;
+                    ui.horizontal(|ui| {
+                        ui.label("Задача:");
+                        let cur = card
+                            .items
+                            .iter()
+                            .find(|i| i.id == self.sel_item)
+                            .map(|i| i.task.clone())
+                            .unwrap_or_else(|| "—".into());
+                        egui::ComboBox::from_id_salt("crm_item")
+                            .width(ui.available_width() - 8.0)
+                            .selected_text(cur)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(self.sel_item.is_empty(), "— без задачи —")
+                                    .clicked()
+                                {
+                                    new_item = Some(String::new());
+                                }
+                                for it in &card.items {
+                                    let label = if it.plan > 0.0 {
+                                        format!("{} ({:.1} ч план)", it.task, it.plan)
+                                    } else {
+                                        it.task.clone()
+                                    };
+                                    if ui
+                                        .selectable_label(self.sel_item == it.id, label)
+                                        .clicked()
+                                    {
+                                        new_item = Some(it.id.clone());
+                                    }
+                                }
+                            });
+                    });
+                    if cards.len() > 1 {
+                        ui.horizontal(|ui| {
+                            ui.label("Карточка:");
+                            egui::ComboBox::from_id_salt("crm_card")
+                                .width(ui.available_width() - 8.0)
+                                .selected_text(format!("{} — {}", card.stage, card.deadline))
+                                .show_ui(ui, |ui| {
+                                    for c in &cards {
+                                        let t = format!(
+                                            "{} — {}",
+                                            c.stage,
+                                            if c.deadline.is_empty() {
+                                                "без срока"
+                                            } else {
+                                                c.deadline.as_str()
+                                            }
+                                        );
+                                        if ui.selectable_label(c.id == self.sel_card, t).clicked()
+                                        {
+                                            new_card = Some(c.id.clone());
+                                        }
+                                    }
+                                });
+                        });
+                    }
+                    if let Some(i) = new_item {
+                        self.sel_item = i;
+                    }
+                    if let Some(c) = new_card {
+                        self.sel_card = c;
+                        self.sel_item.clear();
+                    }
+                    if let Some((dl, days)) = self.crm.nearest_deadline(&self.tag) {
+                        let color = if days < 0 {
+                            Color32::from_rgb(235, 90, 90)
+                        } else if days <= 2 {
+                            Color32::from_rgb(235, 175, 70)
+                        } else {
+                            Color32::from_rgb(140, 200, 140)
+                        };
+                        ui.colored_label(color, format!("Срок: {dl} ({} дн.)", days));
+                    }
+                }
+
+                ui.add_space(4.0);
+                ui.label("Сколько минут:");
+                ui.horizontal_wrapped(|ui| {
+                    for m in [15, 30, 45, 60, 90, 120] {
+                        let sel = self.minutes == m;
+                        if ui.selectable_label(sel, format!("{}", m)).clicked() {
+                            self.minutes = m;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Точно:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.minutes)
+                            .range(1..=1440)
+                            .suffix(" мин"),
+                    );
+                });
+
+                ui.add_space(4.0);
+                ui.label("Что сделал:");
+                let te = ui.add(
+                    egui::TextEdit::multiline(&mut self.what)
+                        .desired_width(ui.available_width())
+                        .desired_rows(3),
+                );
+                if te.has_focus() {
+                    let (enter, shift) = ui.input(|i| {
+                        (
+                            i.key_pressed(egui::Key::Enter),
+                            i.modifiers.shift,
+                        )
+                    });
+                    let want = if self.st.enter_saves {
+                        enter && !shift
+                    } else {
+                        enter && shift
+                    };
+                    if want {
+                        if self.what.ends_with('\n') {
+                            self.what.pop();
+                        }
+                        commit = true;
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Сохранить").clicked() {
+                        commit = true;
+                    }
+                    if editing && ui.button("Удалить").clicked() {
+                        del = true;
+                    }
+                });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    for p in [Period::Today, Period::Week, Period::Month] {
+                        if ui.selectable_label(self.period == p, p.name()).clicked() {
+                            self.period = p;
+                        }
+                    }
+                    ui.label(format!(
+                        "{} ч {} м",
+                        self.total / 60,
+                        self.total % 60
+                    ));
+                });
+
+                egui::ScrollArea::vertical()
+                    .max_height(150.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for e in &self.rows {
+                            let text = format!(
+                                "{}  {}  {} мин  {}",
+                                &e.started[5..],
+                                e.tag,
+                                e.minutes,
+                                e.what
+                            );
+                            let r = ui.selectable_label(
+                                self.edit_id == Some(e.id),
+                                text,
+                            );
+                            if r.clicked() {
+                                open_edit = Some(e.clone());
+                            }
+                        }
+                    });
+            });
+
+        if commit {
+            self.commit(ui.ctx());
+        } else if del {
+            self.delete_current(ui.ctx());
+        } else if let Some(e) = open_edit {
+            self.start_edit(ui.ctx(), &e);
+        } else if close {
+            self.edit_id = None;
+            self.set_view(ui.ctx(), View::Badge);
+        }
+    }
+
+    fn do_export(&mut self, year: i32, month: u32, as_md: bool) {
+        let r = if as_md {
+            export_md(year, month)
+        } else {
+            export_csv(year, month)
+        };
+        self.note = match r {
+            Ok(p) => format!("готово: {p}"),
+            Err(e) => e,
+        };
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        let mut close = false;
+        Self::shell(ui, "head2");
+
+        egui::Frame::NONE
+            .fill(BG)
+            .inner_margin(12.0)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.horizontal(|ui| {
+                    ui.heading("Настройки");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("X").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.separator();
+
+                ui.label("Аватар:");
+                ui.horizontal(|ui| {
+                    let name = self
+                        .st
+                        .avatar
+                        .as_ref()
+                        .and_then(|p| {
+                            std::path::Path::new(p)
+                                .file_name()
+                                .map(|f| f.to_string_lossy().to_string())
+                        })
+                        .unwrap_or_else(|| "не выбран".into());
+                    ui.label(name);
+                    if ui.button("Выбрать…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Картинки", &["png", "jpg", "jpeg", "bmp"])
+                            .pick_file()
+                        {
+                            self.st.avatar = Some(p.to_string_lossy().to_string());
+                            self.avatar = None;
+                        }
+                    }
+                    if self.st.avatar.is_some() && ui.button("Убрать").clicked() {
+                        self.st.avatar = None;
+                        self.avatar = None;
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Slider::new(&mut self.st.badge_size, 64.0..=160.0)
+                        .integer()
+                        .text("Размер плашки"),
+                );
+
+                ui.add_space(4.0);
+                ui.checkbox(&mut self.st.autostart, "Запускать при входе в Windows");
+
+                ui.add_space(4.0);
+                ui.label("Счётчик времени:");
+                ui.radio_value(&mut self.st.time_under, true, "под кругом");
+                ui.radio_value(&mut self.st.time_under, false, "внутри круга");
+
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut self.st.enter_saves,
+                    "Enter сохраняет, Shift+Enter — новая строка",
+                );
+
+                ui.add_space(6.0);
+                ui.separator();
+                if ui
+                    .checkbox(&mut self.st.sum_show, "Сумма часов сверху над кругляшом")
+                    .changed()
+                {
+                    self.sum_tick = Instant::now() - std::time::Duration::from_secs(60);
+                }
+                if self.st.sum_show {
+                    ui.horizontal(|ui| {
+                        ui.label("За период:");
+                        if ui
+                            .selectable_label(self.st.sum_mode != "since", "сегодня")
+                            .clicked()
+                            && self.st.sum_mode != "day"
+                        {
+                            self.st.sum_mode = "day".into();
+                            self.sum_tick = Instant::now() - std::time::Duration::from_secs(60);
+                        }
+                        if ui
+                            .selectable_label(self.st.sum_mode == "since", "с даты")
+                            .clicked()
+                            && self.st.sum_mode != "since"
+                        {
+                            self.st.sum_mode = "since".into();
+                            if self.st.sum_since.trim().is_empty() {
+                                self.st.sum_since =
+                                    Local::now().format("%Y-%m-%d").to_string();
+                            }
+                            self.sum_tick = Instant::now() - std::time::Duration::from_secs(60);
+                        }
+                    });
+                    if self.st.sum_mode == "since" {
+                        ui.horizontal(|ui| {
+                            ui.label("с");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.st.sum_since)
+                                        .desired_width(100.0)
+                                        .hint_text("2026-12-01"),
+                                )
+                                .changed()
+                            {
+                                self.sum_tick =
+                                    Instant::now() - std::time::Duration::from_secs(60);
+                            }
+                            ui.label("по сегодня");
+                        });
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label("Канбан клиентов (открывается в браузере):");
+                ui.horizontal(|ui| {
+                    if self.web_port == 0 {
+                        ui.colored_label(Color32::from_rgb(220, 90, 90), "сервер не поднялся");
+                    } else {
+                        let url = format!("http://127.0.0.1:{}/", self.web_port);
+                        ui.label(&url);
+                        if ui.button("Открыть").clicked() {
+                            let _ = std::process::Command::new("cmd")
+                                .args(["/C", "start", "", &url])
+                                .spawn();
+                        }
+                    }
+                });
+                ui.label("Страница рядом с EXE: «Канбан клиентов.html»");
+                if ui.button("Указать страницу…").clicked() {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("Страница канбана", &["html", "htm"])
+                        .pick_file()
+                    {
+                        self.st.html_path = Some(p.to_string_lossy().to_string());
+                        self.st.save();
+                        if let Ok(mut g) = self.web_html.lock() {
+                            *g = p;
+                        }
+                        self.note = "Страница указана. Обнови вкладку в браузере (F5).".into();
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label("Мини-CRM «Канбан клиентов»:");
+                ui.horizontal(|ui| {
+                    let name = self
+                        .st
+                        .crm_path
+                        .as_ref()
+                        .and_then(|p| {
+                            std::path::Path::new(p)
+                                .file_name()
+                                .map(|f| f.to_string_lossy().to_string())
+                        })
+                        .unwrap_or_else(|| "файл не выбран".into());
+                    ui.label(name);
+                    if ui.button("Выбрать…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Файл CRM", &["json"])
+                            .pick_file()
+                        {
+                            self.st.crm_path = Some(p.to_string_lossy().to_string());
+                            self.st.save();
+                            if let Ok(mut g) = self.web_crm.lock() {
+                                *g = p.clone();
+                            }
+                            self.crm_stamp = None;
+                            self.refresh_crm();
+                        }
+                    }
+                    if ui.button("Синхронизировать").clicked() {
+                        self.note = match self.sync_crm() {
+                            Ok(m) => m,
+                            Err(e) => e,
+                        };
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label("Выгрузка за месяц:");
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut self.exp_year).range(2020..=2100));
+                    ui.label("год");
+                    ui.add(egui::DragValue::new(&mut self.exp_month).range(1..=12));
+                    ui.label("месяц");
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("CSV").clicked() {
+                        self.do_export(self.exp_year, self.exp_month, false);
+                    }
+                    if ui.button("Markdown").clicked() {
+                        self.do_export(self.exp_year, self.exp_month, true);
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.label("База:");
+                ui.label(
+                    std::env::current_dir()
+                        .map(|p| p.join(DB_FILE).to_string_lossy().to_string())
+                        .unwrap_or_else(|_| db()),
+                );
+
+                if !self.note.is_empty() {
+                    ui.add_space(4.0);
+                    ui.colored_label(Color32::from_rgb(255, 180, 80), &self.note);
+                }
+
+                ui.add_space(8.0);
+                if ui.button("Сохранить настройки").clicked() {
+                    self.st.save();
+                    self.note = match self.st.apply_autostart() {
+                        Ok(()) => "Сохранено".into(),
+                        Err(e) => e,
+                    };
+                    close = true;
+                }
+            });
+
+        if close {
+            self.st.save();
+            let size = self.badge_size();
+            self.view = View::Badge;
+            self.last_size = Vec2::ZERO;
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.diag_once(_frame);
+        self.ensure_avatar(ui.ctx());
+        self.handle_menu(ui.ctx());
+
+        // сторож файла CRM: раз в 2 секунды проверяем, не изменился ли он
+        if self.crm_tick.elapsed() > std::time::Duration::from_secs(2) {
+            self.crm_tick = Instant::now();
+            self.refresh_crm();
+        }
+
+        // сумма часов: пересчёт раз в 30 секунд (и после каждой записи)
+        if self.sum_tick.elapsed() > std::time::Duration::from_secs(30) {
+            self.recalc_sum();
+        }
+
+        let size = ui.max_rect().size();
+        if self.hwnd != 0 && (size - self.last_size).length() > 0.5 {
+            self.last_size = size;
+            let h = win::make(self.hwnd as *mut std::ffi::c_void);
+            win::fix_frame(h);
+            win::no_shadow(h);
+            win::clip_top_line(h);
+        }
+
+        match self.view {
+            View::Badge => self.badge(ui),
+            View::Panel => self.panel(ui),
+            View::Settings => self.settings_ui(ui),
+        }
+
+        if self.running.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn хранилище_и_выгрузка() {
+        let dir = std::env::temp_dir().join("zdb_test2");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        let _ = std::fs::remove_file(db());
+        let _ = std::fs::remove_file("zadolbayka-2026-12.csv");
+        let _ = std::fs::remove_file("zadolbayka-2026-12.md");
+
+        append(&Entry {
+            id: 1,
+            started: "2026-12-01 10:00".into(),
+            minutes: 45,
+            tag: "Волга".into(),
+            what: "правка".into(),
+            source: "manual".into(),
+            crm_card: String::new(),
+            crm_item: String::new(),
+        });
+        append(&Entry {
+            id: 2,
+            started: "2026-12-01 11:00".into(),
+            minutes: 90,
+            tag: "Волга".into(),
+            what: "звонок".into(),
+            source: "manual".into(),
+            crm_card: String::new(),
+            crm_item: String::new(),
+        });
+
+        let v = load();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].minutes, 45);
+        assert_eq!(v[0].id, 1);
+
+        let csv = export_csv(2026, 12).unwrap();
+        let text = std::fs::read_to_string(&csv).unwrap();
+        assert!(text.contains("Волга"));
+        assert!(text.contains("2.25"), "нет итога 135 мин = 2.25 ч: {text}");
+
+        let md = export_md(2026, 12).unwrap();
+        let t2 = std::fs::read_to_string(&md).unwrap();
+        assert!(t2.contains("| Волга | 2.25 |"), "нет итога по тегу: {t2}");
+
+        assert!(export_csv(2026, 11).is_err(), "пустой месяц должен быть ошибкой");
+    }
+
+    #[test]
+    fn подсказки_клиентов() {
+        let list: Vec<String> = vec![
+            "Волгаполимер".into(),
+            "Волга".into(),
+            "АСТЗ".into(),
+            "Рязанов".into(),
+        ];
+        // начало слова находит несколько вариантов
+        let h = match_clients(&list, "волг");
+        assert_eq!(h.len(), 2);
+        // точное совпадение не предлагается повторно
+        let h = match_clients(&list, "Волга");
+        assert_eq!(h, vec!["Волгаполимер".to_string()]);
+        // пустой запрос — без подсказок
+        assert!(match_clients(&list, "  ").is_empty());
+        // новый клиент ничем не мешает
+        assert!(match_clients(&list, "НовыйКлиент").is_empty());
+    }
+
+    #[test]
+    fn часы_складываются_по_приходам() {
+        let mk = |id: u64, minutes: i64, what: &str| Entry {
+            id,
+            started: "2026-12-01 10:00".into(),
+            minutes,
+            tag: "Volga".into(),
+            what: what.into(),
+            source: "manual".into(),
+            crm_card: "1700000000003".into(),
+            crm_item: "31".into(),
+        };
+        let e = vec![mk(1, 90, "первый приход"), mk(2, 60, "второй приход")];
+        let facts = build_facts(&e);
+        assert_eq!(facts.len(), 1, "должна быть одна задача");
+        assert!((facts[0].hours - 2.5).abs() < 0.001, "90+60 мин = 2.5 ч");
+        assert_eq!(facts[0].log.len(), 2, "в журнале два прихода");
+        assert_eq!(facts[0].card_id, "1700000000003");
+        assert_eq!(facts[0].item_id, "31");
+
+        // запись без привязки не попадает в факт
+        let mut free = mk(3, 30, "без задачи");
+        free.crm_card.clear();
+        free.crm_item.clear();
+        assert_eq!(build_facts(&[free]).len(), 0);
+    }
+}
