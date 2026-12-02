@@ -40,6 +40,16 @@ pub struct Settings {
     /// Значок у задач, созданных автоматически из записи.
     #[serde(default = "default_auto_icon")]
     pub auto_icon: String,
+    /// Где стоял кругляш по горизонтали (-1 — ещё не запоминали).
+    #[serde(default = "default_pos")]
+    pub pos_x: i32,
+    /// Где стоял кругляш по вертикали (-1 — ещё не запоминали).
+    #[serde(default = "default_pos")]
+    pub pos_y: i32,
+}
+
+fn default_pos() -> i32 {
+    -1
 }
 
 fn default_auto_icon() -> String {
@@ -73,6 +83,8 @@ impl Default for Settings {
             sum_since: String::new(),
             remind_minutes: 0,
             auto_icon: default_auto_icon(),
+            pos_x: -1,
+            pos_y: -1,
         }
     }
 }

@@ -21,21 +21,46 @@ const SETTINGS: Vec2 = Vec2::new(400.0, 800.0);
 const HEAD: f32 = 30.0;
 const DB_FILE: &str = "entries.jsonl";
 
-/// Путь к файлу записей — рядом с EXE, независимо от текущего каталога.
-fn db() -> String {
+/// Каталог, где лежит EXE: от него считаются все файлы данных.
+fn exe_dir() -> std::path::PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join(DB_FILE)))
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| DB_FILE.to_string())
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// Путь к файлу записей — рядом с EXE, независимо от текущего каталога.
+fn db() -> String {
+    exe_dir().join(DB_FILE).to_string_lossy().to_string()
 }
 
 /// Файл выгрузки кладём рядом с EXE, а не в текущий каталог.
 fn out_file(name: &str) -> std::path::PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join(name)))
-        .unwrap_or_else(|| std::path::PathBuf::from(name))
+    exe_dir().join(name)
+}
+
+/// Строка результата служебного режима: у окна нет консоли, println! теряется.
+/// Пишем в файл рядом с EXE и, если программа запущена из консоли, ещё и туда.
+fn say(msg: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out_file("zadolbayka-out.txt"))
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Console::AttachConsole;
+        if AttachConsole(u32::MAX).is_ok() {
+            let mut line = String::from(msg);
+            line.push_str("
+
+");
+            let _ = std::fs::write("CONOUT$", line.as_bytes());
+        }
+    }
 }
 /// «2026-12-02 09:15» → «02.12.2026 09:15». Внутри храним ISO, показываем по-русски.
 fn fmt_dt(s: &str) -> String {
@@ -242,18 +267,18 @@ fn main() -> eframe::Result<()> {
     // Нужен для проверки и для запуска синка руками из консоли.
     if std::env::args().any(|a| a == "--sync") {
         let Some(path) = st.crm_path.clone() else {
-            println!("в настройках не указан файл канбана");
+            say("в настройках не указан файл канбана");
             return Ok(());
         };
         let entries = load();
         let facts = build_facts(&entries);
         if facts.is_empty() {
-            println!("нет записей, привязанных к задачам канбана");
+            say("нет записей, привязанных к задачам канбана");
             return Ok(());
         }
         match crm::write_facts(std::path::Path::new(&path), &facts, 3) {
-            Ok((n, msg)) => println!("выгружено задач: {n}. {msg}"),
-            Err(e) => println!("ошибка записи: {e}"),
+            Ok((n, msg)) => say(&format!("выгружено задач: {n}. {msg}")),
+            Err(e) => say(&format!("ошибка записи: {e}")),
         }
         return Ok(());
     }
@@ -271,27 +296,35 @@ fn main() -> eframe::Result<()> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(chrono::Datelike::month(&now));
         match export_csv(year, month) {
-            Ok(p) => println!("csv: {p}"),
-            Err(e) => println!("csv: {e}"),
+            Ok(p) => say(&format!("csv: {p}")),
+            Err(e) => say(&format!("csv: {e}")),
         }
         match export_md(year, month) {
-            Ok(p) => println!("md: {p}"),
-            Err(e) => println!("md: {e}"),
+            Ok(p) => say(&format!("md: {p}")),
+            Err(e) => say(&format!("md: {e}")),
         }
         return Ok(());
     }
 
     let size = Vec2::new(st.badge_size, st.badge_size);
 
+    let mut vb = egui::ViewportBuilder::default()
+        .with_inner_size(size)
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_always_on_top()
+        .with_resizable(false)
+        .with_title("Задолбайка");
+    // где стоял в прошлый раз; при первом запуске — привычное место
+    let (px, py) = if st.pos_x >= 0 && st.pos_y >= 0 {
+        (st.pos_x as f32, st.pos_y as f32)
+    } else {
+        (1180.0, 220.0)
+    };
+    vb = vb.with_position([px, py]);
+
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size(size)
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_always_on_top()
-            .with_resizable(false)
-            .with_position([1180.0, 220.0])
-            .with_title("Задолбайка"),
+        viewport: vb,
         ..Default::default()
     };
 
@@ -345,8 +378,9 @@ struct App {
     edit_started: String,
     rows: Vec<Entry>,
     total: i64,
-    first: bool,
     hwnd: usize,
+    /// Когда последний раз запоминали позицию кругляша.
+    pos_tick: Instant,
     last_size: Vec2,
     /// Где стоял кругляш до открытия формы — туда же возвращаем после закрытия.
     badge_pos: Option<egui::Pos2>,
@@ -432,11 +466,7 @@ impl App {
 
         let mut a = Self {
             st,
-            view: if std::env::var("ZDB_VIEW").ok().as_deref() == Some("settings") {
-                View::Settings
-            } else {
-                View::Badge
-            },
+            view: View::Badge,
             period: Period::Today,
             running: None,
             tag: String::new(),
@@ -446,8 +476,8 @@ impl App {
             edit_started: String::new(),
             rows: Vec::new(),
             total: 0,
-            first: true,
             hwnd: 0,
+            pos_tick: Instant::now(),
             last_size: Vec2::ZERO,
             badge_pos: None,
             avatar: None,
@@ -476,14 +506,6 @@ impl App {
         };
         a.refresh();
         a.refresh_crm();
-        // отладочный запуск сразу в нужном окне: ZDB_VIEW=settings|panel
-        if let Ok(v) = std::env::var("ZDB_VIEW") {
-            match v.as_str() {
-                "settings" => a.view = View::Settings,
-                "panel" => a.view = View::Panel,
-                _ => {}
-            }
-        }
         // размер окна считаем один раз здесь: у плашки сверху бывает полоса суммы
         let ctx0 = cc.egui_ctx.clone();
         let v = a.view;
@@ -676,11 +698,7 @@ impl App {
             for e in all.iter_mut() {
                 if e.id == id {
                     e.minutes = self.minutes;
-                    e.tag = if self.tag.trim().is_empty() {
-                        "без тега".into()
-                    } else {
-                        self.tag.trim().to_string()
-                    };
+                    e.tag = self.tag.trim().to_string();
                     e.what = self.what.trim().to_string();
                     e.crm_card = self.sel_card.clone();
                     e.crm_item = self.sel_item.clone();
@@ -913,11 +931,11 @@ impl App {
         }
     }
 
-    fn diag_once(&mut self, frame: &eframe::Frame) {
-        if !self.first {
+    /// Один раз достаёт оконный дескриптор: без него не убрать рамку и тень.
+    fn grab_window(&mut self, frame: &eframe::Frame) {
+        if self.hwnd != 0 {
             return;
         }
-        self.first = false;
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         if let Ok(h) = frame.window_handle() {
             if let RawWindowHandle::Win32(w) = h.as_raw() {
@@ -1195,11 +1213,12 @@ impl App {
                         self.sel_card = cards[0].id.clone();
                         self.sel_item.clear();
                     }
+                    // если выбранную карточку убрали снаружи — показываем первую
                     let card = cards
                         .iter()
                         .find(|c| c.id == self.sel_card)
                         .cloned()
-                        .unwrap();
+                        .unwrap_or_else(|| cards[0].clone());
                     let mut new_item: Option<String> = None;
                     let mut new_card: Option<String> = None;
                     ui.horizontal(|ui| {
@@ -1627,11 +1646,7 @@ impl App {
 
                 ui.add_space(4.0);
                 ui.label("База:");
-                ui.label(
-                    std::env::current_dir()
-                        .map(|p| p.join(DB_FILE).to_string_lossy().to_string())
-                        .unwrap_or_else(|_| db()),
-                );
+                ui.label(db());
 
                 if !self.note.is_empty() {
                     ui.add_space(4.0);
@@ -1651,11 +1666,7 @@ impl App {
 
         if close {
             self.st.save();
-            let size = self.badge_size();
-            self.view = View::Badge;
-            self.last_size = Vec2::ZERO;
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            self.set_view(ui.ctx(), View::Badge);
         }
     }
 }
@@ -1665,8 +1676,8 @@ impl eframe::App for App {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.diag_once(_frame);
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.grab_window(frame);
         self.ensure_avatar(ui.ctx());
         self.handle_menu(ui.ctx());
 
@@ -1683,6 +1694,19 @@ impl eframe::App for App {
 
         // режим «спроси, что делал»
         self.tick_nudge(ui.ctx());
+
+        // позицию кругляша помним между запусками (пока он на своём месте, не в форме)
+        if self.view == View::Badge && self.pos_tick.elapsed().as_secs() >= 5 {
+            self.pos_tick = Instant::now();
+            if let Some(p) = ui.ctx().input(|i| i.viewport().outer_rect.map(|r| r.min)) {
+                let (x, y) = (p.x.round() as i32, p.y.round() as i32);
+                if x != self.st.pos_x || y != self.st.pos_y {
+                    self.st.pos_x = x;
+                    self.st.pos_y = y;
+                    self.st.save();
+                }
+            }
+        }
 
         let size = ui.max_rect().size();
         if self.hwnd != 0 && (size - self.last_size).length() > 0.5 {

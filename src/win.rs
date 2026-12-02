@@ -9,12 +9,10 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
-    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    GetClientRect, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
 };
-
-pub const HWND_EMPTY: HWND = HWND(std::ptr::null_mut());
 
 pub fn make(p: *mut c_void) -> HWND {
     HWND(p)
@@ -80,19 +78,6 @@ pub fn no_shadow(hwnd: HWND) {
             &policy as *const _ as *const _,
             std::mem::size_of_val(&policy) as u32,
         );
-    }
-}
-
-/// Скрыть из Alt+Tab и панели задач, не забирать фокус при клике.
-pub fn tool_window(hwnd: HWND) {
-    if !valid(hwnd) {
-        return;
-    }
-    unsafe {
-        let ex = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32)
-            | WS_EX_TOOLWINDOW.0
-            | WS_EX_NOACTIVATE.0;
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
     }
 }
 
