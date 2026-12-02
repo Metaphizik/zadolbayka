@@ -39,6 +39,31 @@ fn out_file(name: &str) -> std::path::PathBuf {
     exe_dir().join(name)
 }
 
+/// Подключает системный шрифт значков: в наборе egui эмодзи нет,
+/// и вместо 🕳️ показывались квадратики.
+fn install_emoji_font(ctx: &egui::Context) {
+    let candidates = [
+        r"C:\Windows\Fonts\seguiemj.ttf",
+        r"C:\Windows\Fonts\seguisym.ttf",
+    ];
+    let mut defs = egui::FontDefinitions::default();
+    let mut added = false;
+    for (i, path) in candidates.iter().enumerate() {
+        if let Ok(bytes) = std::fs::read(path) {
+            let name = format!("system-symbols-{i}");
+            defs.font_data
+                .insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                defs.families.entry(family).or_default().push(name.clone());
+            }
+            added = true;
+        }
+    }
+    if added {
+        ctx.set_fonts(defs);
+    }
+}
+
 /// Строка результата служебного режима: у окна нет консоли, println! теряется.
 /// Пишем в файл рядом с EXE и, если программа запущена из консоли, ещё и туда.
 fn say(msg: &str) {
@@ -62,6 +87,30 @@ fn say(msg: &str) {
         }
     }
 }
+/// «2026-12-01» → «01.12.2026» для поля ввода.
+fn iso_to_ru(s: &str) -> String {
+    let s = s.trim();
+    if s.len() >= 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
+        return format!("{}.{}.{}", &s[8..10], &s[5..7], &s[0..4]);
+    }
+    String::new()
+}
+
+/// «01.12.2026» → «2026-12-01». Мусор и неполную дату не принимаем.
+fn ru_to_iso(s: &str) -> Option<String> {
+    let parts: Vec<&str> = s.trim().split('.').collect();
+    if parts.len() != 3 || parts[2].len() != 4 {
+        return None;
+    }
+    let d: u32 = parts[0].parse().ok()?;
+    let m: u32 = parts[1].parse().ok()?;
+    let y: i32 = parts[2].parse().ok()?;
+    if !(1..=31).contains(&d) || !(1..=12).contains(&m) {
+        return None;
+    }
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
 /// «2026-12-02 09:15» → «02.12.2026 09:15». Внутри храним ISO, показываем по-русски.
 fn fmt_dt(s: &str) -> String {
     let b = s.as_bytes();
@@ -413,6 +462,10 @@ struct App {
     snooze_until: Option<Instant>,
     /// Дата, за которую сводку уже показали (пусто — не показывали).
     report_date: String,
+    /// Открытая вкладка настроек.
+    set_tab: usize,
+    /// Поле «с даты» в русском виде: 01.12.2026. В файле храним 2026-12-01.
+    since_text: String,
     /// Флаг для фонового потока: сейчас мигает напоминание (частые кадры).
     nudge_flag: Arc<AtomicBool>,
 }
@@ -437,6 +490,8 @@ impl App {
             .clone()
             .map(PathBuf::from)
             .unwrap_or_else(|| exe_dir.join("Канбан клиентов.html"));
+        install_emoji_font(&cc.egui_ctx);
+
         let web_crm = Arc::new(Mutex::new(crm_file));
         let web_html = Arc::new(Mutex::new(html_file));
 
@@ -466,7 +521,12 @@ impl App {
 
         let mut a = Self {
             st,
-            view: View::Badge,
+            // --settings: открыть сразу настройки (иконка трея бывает скрыта)
+            view: if std::env::args().any(|a| a == "--settings") {
+                View::Settings
+            } else {
+                View::Badge
+            },
             period: Period::Today,
             running: None,
             tag: String::new(),
@@ -502,6 +562,8 @@ impl App {
             nudge_at: Instant::now(),
             snooze_until: None,
             report_date: String::new(),
+            set_tab: 0,
+            since_text: String::new(),
             nudge_flag,
         };
         a.refresh();
@@ -791,6 +853,13 @@ impl App {
         };
         self.last_size = Vec2::ZERO;
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+
+        if v == View::Settings {
+            self.since_text = iso_to_ru(&self.st.sum_since);
+            if self.since_text.is_empty() {
+                self.since_text = Local::now().format("%d.%m.%Y").to_string();
+            }
+        }
 
         if v == View::Badge {
             if let Some(p) = self.badge_pos.take() {
@@ -1435,6 +1504,24 @@ impl App {
                 });
                 ui.separator();
 
+                // Форма выросла: делим на вкладки, низ всегда виден.
+                ui.horizontal(|ui| {
+                    for (i, name) in ["Вид", "Сумма", "Напоминание", "Канбан"]
+                        .iter()
+                        .enumerate()
+                    {
+                        if ui.selectable_label(self.set_tab == i, *name).clicked() {
+                            self.set_tab = i;
+                        }
+                    }
+                });
+                ui.separator();
+                let scroll_h = (ui.available_height() - 48.0).max(120.0);
+                egui::ScrollArea::vertical()
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                if self.set_tab == 0 {
                 ui.label("Аватар:");
                 ui.horizontal(|ui| {
                     let name = self
@@ -1484,6 +1571,8 @@ impl App {
                     "Enter сохраняет, Shift+Enter — новая строка",
                 );
 
+                }
+                if self.set_tab == 1 {
                 ui.add_space(6.0);
                 ui.separator();
                 if ui
@@ -1521,12 +1610,15 @@ impl App {
                             ui.label("с");
                             if ui
                                 .add(
-                                    egui::TextEdit::singleline(&mut self.st.sum_since)
-                                        .desired_width(100.0)
-                                        .hint_text("2026-12-01"),
+                                    egui::TextEdit::singleline(&mut self.since_text)
+                                        .desired_width(110.0)
+                                        .hint_text("01.12.2026"),
                                 )
                                 .changed()
                             {
+                                if let Some(iso) = ru_to_iso(&self.since_text) {
+                                    self.st.sum_since = iso;
+                                }
                                 self.sum_tick =
                                     Instant::now() - std::time::Duration::from_secs(60);
                             }
@@ -1535,6 +1627,8 @@ impl App {
                     }
                 }
 
+                }
+                if self.set_tab == 2 {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.label("Напоминание «что делал» (рабочие дни 09:00–18:00):");
@@ -1558,6 +1652,8 @@ impl App {
                     }
                 });
 
+                }
+                if self.set_tab == 3 {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.label("Канбан клиентов (открывается в браузере):");
@@ -1647,13 +1743,15 @@ impl App {
                 ui.add_space(4.0);
                 ui.label("База:");
                 ui.label(db());
+                }
+                });
 
                 if !self.note.is_empty() {
                     ui.add_space(4.0);
                     ui.colored_label(Color32::from_rgb(255, 180, 80), &self.note);
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 if ui.button("Сохранить настройки").clicked() {
                     self.st.save();
                     self.note = match self.st.apply_autostart() {
