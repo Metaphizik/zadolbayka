@@ -807,6 +807,15 @@ impl App {
         ui.painter().circle_filled(center, r, fill);
         if self.avatar.is_some() {
             self.paint_avatar(ui.painter(), center, r);
+        } else {
+            // Логотип — тот же, что в трее: тёмный круг с зелёной точкой в центре.
+            // Когда идёт отсчёт, фон уже зелёный, поэтому точка светлее.
+            let dot = if running_secs.is_some() {
+                Color32::from_rgb(220, 245, 220)
+            } else {
+                Color32::from_rgb(76, 175, 80)
+            };
+            ui.painter().circle_filled(center, r * 0.35, dot);
         }
 
         match running_secs {
@@ -841,15 +850,8 @@ impl App {
                 }
             }
             None => {
-                if self.avatar.is_none() {
-                    ui.painter().text(
-                        center,
-                        egui::Align2::CENTER_CENTER,
-                        format!("{}м", self.total),
-                        egui::FontId::proportional(r * 0.42),
-                        Color32::WHITE,
-                    );
-                }
+                // Когда таймер стоит, в круге ничего не пишем: сумму часов показывает
+                // полоса сверху, а сам круг — логотип (или аватар).
             }
         }
 
