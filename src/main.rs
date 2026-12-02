@@ -348,6 +348,8 @@ struct App {
     first: bool,
     hwnd: usize,
     last_size: Vec2,
+    /// Где стоял кругляш до открытия формы — туда же возвращаем после закрытия.
+    badge_pos: Option<egui::Pos2>,
     avatar: Option<egui::TextureHandle>,
     avatar_src: (f32, f32),
     _tray: Option<tray::Tray>,
@@ -447,6 +449,7 @@ impl App {
             first: true,
             hwnd: 0,
             last_size: Vec2::ZERO,
+            badge_pos: None,
             avatar: None,
             avatar_src: (1.0, 1.0),
             _tray: tray_icon,
@@ -756,6 +759,12 @@ impl App {
     }
 
     fn set_view(&mut self, ctx: &egui::Context, v: View) {
+        let prev = self.view;
+        // уходя с кругляша — запоминаем его место, чтобы вернуть после формы
+        if prev == View::Badge && v != View::Badge {
+            self.badge_pos = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
+        }
+
         self.view = v;
         let size = match v {
             View::Badge => self.badge_size(),
@@ -764,6 +773,49 @@ impl App {
         };
         self.last_size = Vec2::ZERO;
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+
+        if v == View::Badge {
+            if let Some(p) = self.badge_pos.take() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(p));
+            }
+        } else {
+            self.place_within_monitor(ctx, size);
+        }
+    }
+
+    /// Ставит окно формы так, чтобы оно целиком уместилось в мониторе, где сейчас кругляш.
+    /// Если у правого края — сдвигаем влево, у нижнего — вверх.
+    fn place_within_monitor(&mut self, ctx: &egui::Context, size: Vec2) {
+        let Some(cur) = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min)) else {
+            return;
+        };
+        let half = (self.st.badge_size * 0.5) as i32;
+        let center_x = cur.x as i32 + half;
+        let center_y = cur.y as i32 + half;
+        let Some((left, top, right, bottom)) = win::work_area_at(center_x, center_y) else {
+            return;
+        };
+
+        let mut nx = cur.x as i32;
+        let mut ny = cur.y as i32;
+        if nx + size.x as i32 > right {
+            nx = right - size.x as i32;
+        }
+        if ny + size.y as i32 > bottom {
+            ny = bottom - size.y as i32;
+        }
+        if nx < left {
+            nx = left;
+        }
+        if ny < top {
+            ny = top;
+        }
+
+        if (nx, ny) != (cur.x as i32, cur.y as i32) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                nx as f32, ny as f32,
+            )));
+        }
     }
 
     fn badge_size(&self) -> Vec2 {

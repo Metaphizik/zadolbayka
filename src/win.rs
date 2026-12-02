@@ -4,7 +4,10 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED,
 };
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{
+    CreateRectRgn, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
     SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_EX_NOACTIVATE,
@@ -100,6 +103,27 @@ pub fn client_size(hwnd: HWND) -> (i32, i32) {
             (r.right - r.left, r.bottom - r.top)
         } else {
             (0, 0)
+        }
+    }
+}
+
+/// Рабочая область (без панели задач) монитора, в котором лежит точка.
+/// Возвращает (лево, верх, право, низ) в экранных пикселях.
+pub fn work_area_at(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+        let hmon = MonitorFromPoint(
+            windows::Win32::Foundation::POINT { x, y },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            let r = info.rcWork;
+            Some((r.left, r.top, r.right, r.bottom))
+        } else {
+            None
         }
     }
 }
