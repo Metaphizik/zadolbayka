@@ -28,6 +28,22 @@ fn db() -> String {
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| DB_FILE.to_string())
 }
+
+/// Файл выгрузки кладём рядом с EXE, а не в текущий каталог.
+fn out_file(name: &str) -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(name)))
+        .unwrap_or_else(|| std::path::PathBuf::from(name))
+}
+/// «2026-12-02 09:15» → «02.12.2026 09:15». Внутри храним ISO, показываем по-русски.
+fn fmt_dt(s: &str) -> String {
+    let b = s.as_bytes();
+    if s.len() >= 10 && b[4] == b'-' && b[7] == b'-' {
+        return format!("{}.{}.{}{}", &s[8..10], &s[5..7], &s[0..4], &s[10..]);
+    }
+    s.to_string()
+}
 const TIME_BAND: f32 = 24.0;
 /// Полоса над кругляшом: сумма записанных часов.
 const SUM_BAND: f32 = 22.0;
@@ -67,7 +83,7 @@ fn export_csv(year: i32, month: u32) -> Result<String, String> {
     for e in &rows {
         s.push_str(&format!(
             "{};{};{};{};{:.2};{}\n",
-            &e.started[0..10],
+            fmt_dt(&e.started[0..10]),
             &e.started[11..],
             e.tag,
             e.minutes,
@@ -77,9 +93,10 @@ fn export_csv(year: i32, month: u32) -> Result<String, String> {
         sum += e.minutes;
     }
     s.push_str(&format!(";;;;{:.2};\n", sum as f64 / 60.0));
-    let path = format!("zadolbayka-{prefix}.csv");
+    let name = format!("zadolbayka-{prefix}.csv");
+    let path = out_file(&name);
     std::fs::write(&path, s).map_err(|e| format!("не записалось: {e}"))?;
-    Ok(path)
+    Ok(path.to_string_lossy().to_string())
 }
 
 fn export_md(year: i32, month: u32) -> Result<String, String> {
@@ -100,7 +117,7 @@ fn export_md(year: i32, month: u32) -> Result<String, String> {
     for e in &rows {
         s.push_str(&format!(
             "| {} | {} | {} | {} | {} |\n",
-            &e.started[0..10],
+            fmt_dt(&e.started[0..10]),
             &e.started[11..],
             e.tag,
             e.minutes,
@@ -114,9 +131,10 @@ fn export_md(year: i32, month: u32) -> Result<String, String> {
         sum += m;
     }
     s.push_str(&format!("| **Всего** | **{:.2}** |\n", sum as f64 / 60.0));
-    let path = format!("zadolbayka-{prefix}.md");
+    let name = format!("zadolbayka-{prefix}.md");
+    let path = out_file(&name);
     std::fs::write(&path, s).map_err(|e| format!("не записалось: {e}"))?;
-    Ok(path)
+    Ok(path.to_string_lossy().to_string())
 }
 
 fn new_id() -> u64 {
@@ -233,6 +251,29 @@ fn main() -> eframe::Result<()> {
         match crm::write_facts(std::path::Path::new(&path), &facts, 3) {
             Ok((n, msg)) => println!("выгружено задач: {n}. {msg}"),
             Err(e) => println!("ошибка записи: {e}"),
+        }
+        return Ok(());
+    }
+
+    // Служебный режим: выгрузить месяц в CSV и Markdown без окна.
+    if let Some(pos) = std::env::args().position(|a| a == "--export") {
+        let args: Vec<String> = std::env::args().collect();
+        let now = Local::now();
+        let year: i32 = args
+            .get(pos + 1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(chrono::Datelike::year(&now));
+        let month: u32 = args
+            .get(pos + 2)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(chrono::Datelike::month(&now));
+        match export_csv(year, month) {
+            Ok(p) => println!("csv: {p}"),
+            Err(e) => println!("csv: {e}"),
+        }
+        match export_md(year, month) {
+            Ok(p) => println!("md: {p}"),
+            Err(e) => println!("md: {e}"),
         }
         return Ok(());
     }
@@ -864,7 +905,7 @@ impl App {
                 ui.separator();
 
                 if editing {
-                    ui.label(format!("Начало: {}", self.edit_started));
+                    ui.label(format!("Начало: {}", fmt_dt(&self.edit_started)));
                     ui.add_space(2.0);
                 }
 
@@ -1066,7 +1107,7 @@ impl App {
                         for e in &self.rows {
                             let text = format!(
                                 "{}  {}  {} мин  {}",
-                                &e.started[5..],
+                                fmt_dt(&e.started),
                                 e.tag,
                                 e.minutes,
                                 e.what
@@ -1392,6 +1433,14 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn даты_показываются_по_русски() {
+        assert_eq!(fmt_dt("2026-12-02 09:15"), "02.12.2026 09:15");
+        assert_eq!(fmt_dt("2026-12-02"), "02.12.2026");
+        assert_eq!(fmt_dt("мусор"), "мусор");
+        assert_eq!(fmt_dt(""), "");
+    }
 
     #[test]
     fn хранилище_и_выгрузка() {
