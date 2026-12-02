@@ -161,6 +161,102 @@ pub struct Fact {
 ///
 /// Перед записью файл перечитывается: если его изменили меньше `guard_secs`
 /// секунд назад — вероятно, в браузере идёт работа, и запись отменяется.
+
+/// Создаёт задачу в канбане из записи без привязки.
+/// Ищет месячную карточку клиента; если её нет — создаёт новую в первой стадии.
+/// Возвращает (id карточки, id задачи) — их надо записать в саму запись,
+/// иначе факт часов не найдёт задачу.
+pub fn auto_task(path: &Path, client: &str, what: &str, icon: &str) -> Result<(String, String), String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("файл канбана не читается: {e}"))?;
+    let mut v: Value =
+        serde_json::from_str(&text).map_err(|e| format!("файл канбана не разобрался: {e}"))?;
+
+    let client = client.trim();
+    if client.is_empty() {
+        return Err("пустой клиент".into());
+    }
+
+    let title: String = {
+        let w = what.trim();
+        if w.is_empty() {
+            client.to_string()
+        } else {
+            w.chars().take(80).collect()
+        }
+    };
+    let date = chrono::Local::now().format("%d.%m.%Y").to_string();
+    let task_title = format!("{} {} {}", icon.trim(), title, date)
+        .trim()
+        .to_string();
+
+    // первая стадия — сюда попадут новые одноразовые карточки
+    let first_stage = v
+        .get("stages")
+        .and_then(|s| s.as_array())
+        .and_then(|a| a.first())
+        .and_then(|s| s.get("name"))
+        .and_then(|n| n.as_str())
+        .unwrap_or("в работе")
+        .to_string();
+
+    let cards = v
+        .get_mut("cards")
+        .and_then(|c| c.as_array_mut())
+        .ok_or("в файле канбана нет списка cards")?;
+
+    let mut found: Option<usize> = None;
+    for (i, c) in cards.iter().enumerate() {
+        let name = c.get("name").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let monthly = c.get("monthly").and_then(|x| x.as_bool()).unwrap_or(false);
+        if monthly && name.eq_ignore_ascii_case(client) {
+            found = Some(i);
+            break;
+        }
+    }
+
+    let item_id = format!("it{}", chrono::Local::now().timestamp_millis());
+
+    let card_id = if let Some(i) = found {
+        let c = &mut cards[i];
+        let items = c
+            .get_mut("items")
+            .and_then(|x| x.as_array_mut())
+            .ok_or("у карточки нет списка items")?;
+        items.push(serde_json::json!({
+            "id": item_id,
+            "task": task_title,
+            "notes": "",
+            "hours": 0
+        }));
+        match c.get("id") {
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::String(s)) => s.clone(),
+            _ => String::new(),
+        }
+    } else {
+        let id_num = chrono::Local::now().timestamp_millis();
+        cards.push(serde_json::json!({
+            "id": id_num,
+            "name": client,
+            "stage": first_stage,
+            "deadline": "",
+            "items": [{"id": item_id, "task": task_title, "notes": "", "hours": 0}],
+            "x": 40,
+            "y": 40,
+            "monthly": false
+        }));
+        id_num.to_string()
+    };
+
+    let tmp = path.with_extension("json.tmp");
+    let out = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, out).map_err(|e| format!("не записалось: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("не переименовалось: {e}"))?;
+
+    Ok((card_id, item_id))
+}
+
 pub fn write_facts(path: &Path, facts: &[Fact], guard_secs: u64) -> Result<(usize, String), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("файл CRM не читается: {e}"))?;
     let mut v: Value =
@@ -223,6 +319,41 @@ fn round2(x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn авто_задача_в_месячную_карточку() {
+        let dir = std::env::temp_dir().join("zdb_auto");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("kanban.json");
+        let store = serde_json::json!({
+            "cards": [
+                {"id": 111, "name": "Коннект", "monthly": true, "stage": "в работе", "items": []},
+                {"id": 222, "name": "Промторг", "monthly": false, "stage": "в работе", "items": []}
+            ],
+            "stages": [{"name": "позвонить"}, {"name": "в работе"}]
+        });
+        std::fs::write(&p, serde_json::to_string(&store).unwrap()).unwrap();
+
+        // клиент с месячной карточкой — задача добавляется внутрь неё
+        let (card, item) = auto_task(&p, "Коннект", "правка отчёта", "🕳️").unwrap();
+        assert_eq!(card, "111");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let items = v["cards"][0]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0]["task"].as_str().unwrap().contains("правка отчёта"));
+        assert!(items[0]["task"].as_str().unwrap().contains("🕳️"));
+        assert_eq!(items[0]["id"].as_str().unwrap(), item);
+
+        // клиента нет — создаётся новая карточка в первой стадии
+        let (card2, _) = auto_task(&p, "Новый", "звонок", "🕳️").unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let last = v["cards"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["name"].as_str().unwrap(), "Новый");
+        assert_eq!(last["stage"].as_str().unwrap(), "позвонить");
+        assert_eq!(last["monthly"].as_bool().unwrap(), false);
+        assert_eq!(last["id"].to_string(), card2);
+    }
 
     #[test]
     fn чтение_и_запись_факта() {

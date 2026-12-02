@@ -34,6 +34,16 @@ pub struct Settings {
     /// Начало периода для sum_mode = "since" (ГГГГ-ММ-ДД).
     #[serde(default)]
     pub sum_since: String,
+    /// Спрашивать «что делал» каждые N минут без записей. 0 — не спрашивать.
+    #[serde(default)]
+    pub remind_minutes: u32,
+    /// Значок у задач, созданных автоматически из записи.
+    #[serde(default = "default_auto_icon")]
+    pub auto_icon: String,
+}
+
+fn default_auto_icon() -> String {
+    "🕳️".to_string()
 }
 
 fn default_day() -> String {
@@ -61,6 +71,8 @@ impl Default for Settings {
             sum_show: true,
             sum_mode: default_day(),
             sum_since: String::new(),
+            remind_minutes: 0,
+            auto_icon: default_auto_icon(),
         }
     }
 }

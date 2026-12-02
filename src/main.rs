@@ -7,6 +7,7 @@ mod web;
 mod win;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -16,7 +17,7 @@ use egui::{Color32, Sense, Vec2};
 use settings::Settings;
 
 const PANEL: Vec2 = Vec2::new(380.0, 540.0);
-const SETTINGS: Vec2 = Vec2::new(400.0, 720.0);
+const SETTINGS: Vec2 = Vec2::new(400.0, 800.0);
 const HEAD: f32 = 30.0;
 const DB_FILE: &str = "entries.jsonl";
 
@@ -47,6 +48,8 @@ fn fmt_dt(s: &str) -> String {
 const TIME_BAND: f32 = 24.0;
 /// Полоса над кругляшом: сумма записанных часов.
 const SUM_BAND: f32 = 22.0;
+/// Полоса под кругляшом с кнопками «Записать»/«Отложить».
+const NUDGE_BAND: f32 = 30.0;
 
 const BG: Color32 = Color32::from_rgb(28, 32, 38);
 const CIRCLE: Color32 = Color32::from_rgb(38, 50, 56);
@@ -364,6 +367,18 @@ struct App {
     sum_text: String,
     /// Когда сумма пересчитывалась — чтобы не читать файл каждый кадр.
     sum_tick: Instant,
+    /// Когда была последняя запись (для режима «спроси, что делал»).
+    last_activity: Instant,
+    /// Сейчас мигает напоминание и ждём отписки.
+    nudging: bool,
+    /// Когда показали напоминание (для повтора через 15 минут).
+    nudge_at: Instant,
+    /// Отложено до этого момента.
+    snooze_until: Option<Instant>,
+    /// Дата, за которую сводку уже показали (пусто — не показывали).
+    report_date: String,
+    /// Флаг для фонового потока: сейчас мигает напоминание (частые кадры).
+    nudge_flag: Arc<AtomicBool>,
 }
 
 impl App {
@@ -388,6 +403,19 @@ impl App {
             .unwrap_or_else(|| exe_dir.join("Канбан клиентов.html"));
         let web_crm = Arc::new(Mutex::new(crm_file));
         let web_html = Arc::new(Mutex::new(html_file));
+
+        // Фоновый «будильник»: когда окно неактивно, egui сам не просыпается
+        // по request_repaint_after. Этот поток будит его: редко в покое, часто при мигании.
+        let nudge_flag = Arc::new(AtomicBool::new(false));
+        {
+            let flag = nudge_flag.clone();
+            let ctx_wake = cc.egui_ctx.clone();
+            std::thread::spawn(move || loop {
+                let fast = flag.load(Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(if fast { 70 } else { 1500 }));
+                ctx_wake.request_repaint();
+            });
+        }
         let mut note = String::new();
         let web_port = match web::start(web::Ctx {
             crm: web_crm.clone(),
@@ -436,6 +464,12 @@ impl App {
             web_port,
             sum_text: String::new(),
             sum_tick: Instant::now(),
+            last_activity: Instant::now(),
+            nudging: false,
+            nudge_at: Instant::now(),
+            snooze_until: None,
+            report_date: String::new(),
+            nudge_flag,
         };
         a.refresh();
         a.refresh_crm();
@@ -519,6 +553,78 @@ impl App {
         }
     }
 
+    /// Режим «спроси, что делал»: раз в N минут без записей поднимаем напоминание.
+    /// Пока не отпишется — повторяем каждые 15 минут.
+    fn tick_nudge(&mut self, ctx: &egui::Context) {
+        let now = Local::now();
+        use chrono::{Datelike, Timelike};
+        let mins = now.hour() * 60 + now.minute();
+        let weekend = matches!(now.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun);
+        let work = !weekend && (9 * 60..18 * 60).contains(&mins);
+        let period = self.st.remind_minutes as u64;
+
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let summary_due = !weekend
+            && (18 * 60..19 * 60).contains(&mins)
+            && self.report_date != today;
+
+        let mut allowed = period > 0
+            && work
+            && self.running.is_none()
+            && self.view == View::Badge;
+
+        // сводка за день в 18:00 показывается один раз, даже если режим выключен
+        if !allowed && summary_due && self.running.is_none() && self.view == View::Badge {
+            self.report_date = today.clone();
+            self.nudging = true;
+            self.nudge_at = Instant::now();
+            let size = self.badge_size();
+            self.last_size = Vec2::ZERO;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            self.nudge_flag.store(true, Ordering::Relaxed);
+            return;
+        }
+
+        if allowed {
+            if let Some(until) = self.snooze_until {
+                if Instant::now() < until {
+                    allowed = false;
+                } else {
+                    self.snooze_until = None;
+                }
+            }
+        }
+
+        if !allowed {
+            if self.nudging {
+                self.nudging = false;
+                let size = self.badge_size();
+                self.last_size = Vec2::ZERO;
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            }
+            return;
+        }
+
+        if !self.nudging {
+            if self.last_activity.elapsed().as_secs() >= period * 60 {
+                self.nudging = true;
+                self.nudge_at = Instant::now();
+                let size = self.badge_size();
+                self.last_size = Vec2::ZERO;
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            }
+        } else if self.nudge_at.elapsed().as_secs() >= 15 * 60 {
+            // не отписался — поднимаем снова
+            self.nudge_at = Instant::now();
+        }
+
+        if self.nudging {
+            ctx.request_repaint();
+        }
+        self.nudge_flag.store(self.nudging, Ordering::Relaxed);
+
+    }
+
     /// Сторож файла CRM: перечитывает, когда файл изменился снаружи.
     fn refresh_crm(&mut self) {
         let Some(p) = self.st.crm_path.clone() else {
@@ -557,6 +663,11 @@ impl App {
     }
 
     fn commit(&mut self, ctx: &egui::Context) {
+        // клиент обязателен: без него запись не пишем
+        if self.tag.trim().is_empty() {
+            self.note = "Укажи клиента: без него запись не сохраняется".into();
+            return;
+        }
         if let Some(id) = self.edit_id {
             let mut all = load();
             for e in all.iter_mut() {
@@ -574,10 +685,28 @@ impl App {
             }
             save_all(&all);
         } else {
-            if self.tag.trim().is_empty() {
-                self.tag = "без тега".into();
-            }
             let start = Local::now() - Duration::minutes(self.minutes);
+            let mut crm_card = self.sel_card.clone();
+            let mut crm_item = self.sel_item.clone();
+            // не привязано к задаче — создаём её в канбане и сразу пишем id в запись
+            if crm_item.is_empty() {
+                if let Some(p) = self.st.crm_path.clone() {
+                    if !p.is_empty() {
+                        match crm::auto_task(
+                            std::path::Path::new(&p),
+                            self.tag.trim(),
+                            self.what.trim(),
+                            &self.st.auto_icon,
+                        ) {
+                            Ok((cid, iid)) => {
+                                crm_card = cid;
+                                crm_item = iid;
+                            }
+                            Err(e) => self.note = e,
+                        }
+                    }
+                }
+            }
             append(&Entry {
                 id: new_id(),
                 started: start.format("%Y-%m-%d %H:%M").to_string(),
@@ -585,12 +714,14 @@ impl App {
                 tag: self.tag.trim().to_string(),
                 what: self.what.trim().to_string(),
                 source: "manual".into(),
-                crm_card: self.sel_card.clone(),
-                crm_item: self.sel_item.clone(),
+                crm_card,
+                crm_item,
             });
         }
         self.what.clear();
         self.edit_id = None;
+        self.last_activity = Instant::now();
+        self.nudging = false;
         self.refresh();
         if let Some(p) = self.st.crm_path.clone() {
             if !p.is_empty() {
@@ -638,11 +769,13 @@ impl App {
     fn badge_size(&self) -> Vec2 {
         let d = self.st.badge_size;
         let top = self.top_band();
-        let bottom = if self.running.is_some() && self.st.time_under {
-            TIME_BAND
-        } else {
-            0.0
-        };
+        let mut bottom = 0.0;
+        if self.running.is_some() && self.st.time_under {
+            bottom += TIME_BAND;
+        }
+        if self.nudging {
+            bottom += NUDGE_BAND;
+        }
         Vec2::new(d, d + top + bottom)
     }
 
@@ -663,6 +796,8 @@ impl App {
         self.running = Some(Instant::now());
         self.edit_id = None;
         self.what.clear();
+        self.last_activity = Instant::now();
+        self.nudging = false;
         let size = self.badge_size();
         self.last_size = Vec2::ZERO;
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
@@ -818,6 +953,19 @@ impl App {
             ui.painter().circle_filled(center, r * 0.35, dot);
         }
 
+        // напоминание: плавно мигающая красная обводка — внутри круга, чтобы не обрезалась краем окна
+        if self.nudging {
+            let t = ui.input(|i| i.time) as f32;
+            let k = ((t * 2.2).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            let alpha = (90.0 + 150.0 * k) as u8;
+            let width = 2.0 + 2.0 * k;
+            ui.painter().circle_stroke(
+                center,
+                r - 1.0 - width * 0.5,
+                egui::Stroke::new(width, Color32::from_rgba_unmultiplied(235, 60, 60, alpha)),
+            );
+        }
+
         match running_secs {
             Some(secs) => {
                 let txt = Self::fmt_elapsed(secs);
@@ -852,6 +1000,54 @@ impl App {
             None => {
                 // Когда таймер стоит, в круге ничего не пишем: сумму часов показывает
                 // полоса сверху, а сам круг — логотип (или аватар).
+            }
+        }
+
+        if self.nudging {
+            let bar = egui::Rect::from_min_size(
+                egui::pos2(full.min.x, full.min.y + top + d + 2.0),
+                egui::vec2(d, NUDGE_BAND - 6.0),
+            );
+            let gap = 4.0;
+            let bw = (bar.width() - gap) / 2.0;
+            let left = egui::Rect::from_min_size(bar.min, egui::vec2(bw, bar.height()));
+            let right = egui::Rect::from_min_size(
+                egui::pos2(bar.min.x + bw + gap, bar.min.y),
+                egui::vec2(bw, bar.height()),
+            );
+            ui.painter()
+                .rect_filled(left, 6.0, Color32::from_rgb(46, 125, 50));
+            ui.painter()
+                .rect_filled(right, 6.0, Color32::from_rgb(72, 76, 84));
+            ui.painter().text(
+                left.center(),
+                egui::Align2::CENTER_CENTER,
+                "Записать",
+                egui::FontId::proportional(11.0),
+                Color32::WHITE,
+            );
+            ui.painter().text(
+                right.center(),
+                egui::Align2::CENTER_CENTER,
+                "Отложить",
+                egui::FontId::proportional(11.0),
+                Color32::WHITE,
+            );
+
+            let b1 = ui.interact(left, ui.scope_id().with("nudge-write"), Sense::click());
+            let b2 = ui.interact(right, ui.scope_id().with("nudge-snooze"), Sense::click());
+            if b1.clicked() {
+                self.nudging = false;
+                self.edit_id = None;
+                self.set_view(ui.ctx(), View::Panel);
+            } else if b2.clicked() {
+                self.nudging = false;
+                self.snooze_until =
+                    Some(Instant::now() + std::time::Duration::from_secs(15 * 60));
+                let size = self.badge_size();
+                self.last_size = Vec2::ZERO;
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
             }
         }
 
@@ -1270,6 +1466,29 @@ impl App {
 
                 ui.add_space(6.0);
                 ui.separator();
+                ui.label("Напоминание «что делал» (рабочие дни 09:00–18:00):");
+                ui.add(
+                    egui::Slider::new(&mut self.st.remind_minutes, 0..=180)
+                        .text("мин без записей (0 — выкл)"),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("значок авто-задач:");
+                    let mut icon = self.st.auto_icon.clone();
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut icon).desired_width(36.0))
+                        .changed()
+                    {
+                        self.st.auto_icon = icon;
+                    }
+                    for v in ["🕳️", "🤖", "🐴", "⚡", "🧟"] {
+                        if ui.small_button(v).clicked() {
+                            self.st.auto_icon = v.to_string();
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
                 ui.label("Канбан клиентов (открывается в браузере):");
                 ui.horizontal(|ui| {
                     if self.web_port == 0 {
@@ -1409,6 +1628,9 @@ impl eframe::App for App {
         if self.sum_tick.elapsed() > std::time::Duration::from_secs(30) {
             self.recalc_sum();
         }
+
+        // режим «спроси, что делал»
+        self.tick_nudge(ui.ctx());
 
         let size = ui.max_rect().size();
         if self.hwnd != 0 && (size - self.last_size).length() > 0.5 {
