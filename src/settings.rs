@@ -46,6 +46,12 @@ pub struct Settings {
     /// Не прыгать, когда микрофон занят (идёт созвон).
     #[serde(default = "default_true")]
     pub jump_skip_mic: bool,
+    /// План на месяц, часов (0 — план не задан).
+    #[serde(default)]
+    pub plan_hours: i64,
+    /// Рисовать на кругляше дугу к плану месяца.
+    #[serde(default = "default_true")]
+    pub plan_arc: bool,
     /// Значок у задач, созданных автоматически из записи.
     #[serde(default = "default_auto_icon")]
     pub auto_icon: String,
@@ -98,6 +104,8 @@ impl Default for Settings {
             jump_center: true,
             jump_secs: 15,
             jump_skip_mic: true,
+            plan_hours: 0,
+            plan_arc: true,
             auto_icon: default_auto_icon(),
             pos_x: -1,
             pos_y: -1,

@@ -55,7 +55,9 @@ fn main() {
     };
 
     match Command::new(&windres)
-        .args(["app.rc", "-O", "coff", "-o", &obj])
+        // app.rc сохранён в UTF-8: без этого русские строки в сведениях о файле
+        // попадают в EXE как кракозябры (в диспетчере задач видно «Р—Р°РґРѕР»…»)
+        .args(["--codepage=65001", "app.rc", "-O", "coff", "-o", &obj])
         .status()
     {
         Ok(s) if s.success() => println!("cargo:rustc-link-arg={obj}"),

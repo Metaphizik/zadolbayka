@@ -122,6 +122,14 @@ fn fmt_dt(s: &str) -> String {
 const TIME_BAND: f32 = 24.0;
 /// Полоса над кругляшом: сумма записанных часов.
 const SUM_BAND: f32 = 22.0;
+/// Полоса под кругом с планом месяца («184 ч · план»).
+const PLAN_BAND: f32 = 20.0;
+/// Светло-зелёная дуга: норма закрыта или перекрыта.
+const ARC_OK: Color32 = Color32::from_rgb(168, 230, 163);
+/// Серая дуга: до нормы ещё не дошёл.
+const ARC_LOW: Color32 = Color32::from_rgb(150, 150, 150);
+/// Риска нормы на круге.
+const ARC_MARK: Color32 = Color32::from_rgb(232, 209, 138);
 /// Полоса под кругляшом с кнопками «Записать»/«Отложить».
 const NUDGE_BAND: f32 = 30.0;
 
@@ -238,6 +246,61 @@ fn match_clients(list: &[String], query: &str) -> Vec<String> {
 
 /// Собирает факт часов по задачам CRM из записей.
 /// Часы складываются: задача может делаться в несколько приходов.
+/// Дуга окружности как ломаная: концы остаются острыми (без закруглений).
+fn paint_arc(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    r: f32,
+    a0: f32,
+    a1: f32,
+    w: f32,
+    color: Color32,
+) {
+    let steps = (((a1 - a0).abs() * r) / 2.0).ceil().max(2.0) as usize;
+    let pts: Vec<egui::Pos2> = (0..=steps)
+        .map(|i| {
+            let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
+            egui::pos2(center.x + r * a.cos(), center.y + r * a.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, egui::Stroke::new(w, color)));
+}
+
+/// Рабочие дни (пн–пт) в отрезке дат, включая обе границы.
+fn workdays_between(from: NaiveDate, to: NaiveDate) -> i64 {
+    use chrono::Datelike;
+    if to < from {
+        return 0;
+    }
+    let mut d = from;
+    let mut n = 0;
+    while d <= to {
+        if d.weekday().num_days_from_monday() < 5 {
+            n += 1;
+        }
+        d += Duration::days(1);
+    }
+    n
+}
+
+/// Норма минут за отрезок: план месяца разложен по рабочим дням месяца.
+/// Если план не задан — норма 0 (никаких полос и сравнений не показываем).
+fn norm_minutes_for(plan_hours: i64, from: NaiveDate, to: NaiveDate) -> i64 {
+    use chrono::Datelike;
+    if plan_hours <= 0 {
+        return 0;
+    }
+    let m0 = NaiveDate::from_ymd_opt(from.year(), from.month(), 1).unwrap_or(from);
+    let m1 = match from.month() {
+        12 => NaiveDate::from_ymd_opt(from.year() + 1, 1, 1),
+        m => NaiveDate::from_ymd_opt(from.year(), m + 1, 1),
+    }
+    .unwrap_or(to);
+    let in_month = workdays_between(m0, m1 - Duration::days(1)).max(1);
+    let days = workdays_between(from, to);
+    plan_hours * 60 * days / in_month
+}
+
 /// Оплачиваемые минуты за период. Внутренние записи (прокрастинация, учёба)
 /// в сумму не идут, но остаются в файле, CSV и канбане.
 fn sum_billable(entries: &[Entry], from: &str, to: &str) -> i64 {
@@ -471,6 +534,10 @@ struct App {
     web_port: u16,
     /// Текст суммы часов для полосы над кругляшом.
     sum_text: String,
+    /// Норма к сегодня, минуты (план месяца, разложенный по рабочим дням).
+    plan_norm: i64,
+    /// Записано за месяц, минуты (включая внутренние) — для дуги к плану.
+    plan_fact: i64,
     /// Когда сумма пересчитывалась — чтобы не читать файл каждый кадр.
     sum_tick: Instant,
     /// Когда была последняя запись (для режима «спроси, что делал»).
@@ -586,6 +653,8 @@ impl App {
             web_html,
             web_port,
             sum_text: String::new(),
+            plan_norm: 0,
+            plan_fact: 0,
             sum_tick: Instant::now(),
             last_activity: Instant::now(),
             nudging: false,
@@ -633,7 +702,40 @@ impl App {
             .collect();
         self.rows.sort_by(|a, b| b.started.cmp(&a.started));
         self.total = self.rows.iter().map(|e| e.minutes).sum();
+        self.recalc_plan(today);
         self.recalc_sum();
+    }
+
+    /// Начало и конец выбранного периода (по сегодняшний день).
+    fn period_range(&self) -> (NaiveDate, NaiveDate) {
+        let today = Local::now().date_naive();
+        let from = match self.period {
+            Period::Today => today,
+            Period::Week => today - Duration::days(6),
+            Period::Month => NaiveDate::from_ymd_opt(
+                chrono::Datelike::year(&today),
+                chrono::Datelike::month(&today),
+                1,
+            )
+            .unwrap_or(today),
+        };
+        (from, today)
+    }
+
+    /// Норма к сегодня и факт месяца — для дуги на кругляше.
+    fn recalc_plan(&mut self, today: chrono::NaiveDate) {
+        use chrono::Datelike;
+        self.plan_norm = norm_minutes_for(
+            self.st.plan_hours,
+            NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today),
+            today,
+        );
+        let ym = today.format("%Y-%m").to_string();
+        self.plan_fact = load()
+            .iter()
+            .filter(|e| e.started.get(0..7) == Some(ym.as_str()))
+            .map(|e| e.minutes)
+            .sum();
     }
 
     /// Сумма записанных часов для полосы над кругляшом:
@@ -982,6 +1084,11 @@ impl App {
         }
     }
 
+    /// Задан план месяца и не отключена полоса — значит рисуем дугу и цифру.
+    fn plan_arc_on(&self) -> bool {
+        self.st.plan_hours > 0 && self.st.plan_arc
+    }
+
     fn badge_size(&self) -> Vec2 {
         let d = self.st.badge_size;
         let top = self.top_band();
@@ -991,6 +1098,9 @@ impl App {
         }
         if self.nudging {
             bottom += NUDGE_BAND;
+        }
+        if self.plan_arc_on() {
+            bottom += PLAN_BAND;
         }
         Vec2::new(d, d + top + bottom)
     }
@@ -1169,6 +1279,42 @@ impl App {
             ui.painter().circle_filled(center, r * 0.35, dot);
         }
 
+        // Дуга к плану месяца: весь круг = план, риска = норма на сегодня.
+        if self.plan_arc_on() {
+            let plan_min = (self.st.plan_hours * 60) as f32;
+            let fact = self.plan_fact.max(0) as f32;
+            let norm = self.plan_norm.max(0) as f32;
+            let w = 6.0;
+            let ra = r - w * 0.5 - 1.5;
+            let start = -std::f32::consts::FRAC_PI_2;
+            let full = std::f32::consts::TAU;
+            let f = (fact / plan_min).clamp(0.0, 1.0);
+            if f > 0.0 {
+                let color = if fact >= norm { ARC_OK } else { ARC_LOW };
+                // тёмная окантовка: на светлом фото серую дугу иначе не видно
+                paint_arc(
+                    ui.painter(),
+                    center,
+                    ra,
+                    start,
+                    start + full * f,
+                    w + 3.0,
+                    Color32::from_black_alpha(120),
+                );
+                paint_arc(ui.painter(), center, ra, start, start + full * f, w, color);
+            }
+            let n = (norm / plan_min).clamp(0.0, 1.0);
+            if plan_min > 0.0 {
+                let a = start + full * n;
+                let (sin, cos) = (a.sin(), a.cos());
+                let p0 = egui::pos2(center.x + (ra - w * 0.5 - 1.0) * cos,
+                                    center.y + (ra - w * 0.5 - 1.0) * sin);
+                let p1 = egui::pos2(center.x + (ra + w * 0.5 + 1.0) * cos,
+                                    center.y + (ra + w * 0.5 + 1.0) * sin);
+                ui.painter().line_segment([p0, p1], egui::Stroke::new(2.5, ARC_MARK));
+            }
+        }
+
         // напоминание: плавно мигающая красная обводка — внутри круга, чтобы не обрезалась краем окна
         if self.nudging {
             let t = ui.input(|i| i.time) as f32;
@@ -1228,6 +1374,25 @@ impl App {
                 // Когда таймер стоит, в круге ничего не пишем: сумму часов показывает
                 // полоса сверху, а сам круг — логотип (или аватар).
             }
+        }
+
+        // подпись плана под кругом: «184 ч · план»
+        if self.plan_arc_on() {
+            let y = top
+                + d
+                + if self.running.is_some() && self.st.time_under {
+                    TIME_BAND
+                } else {
+                    0.0
+                }
+                + PLAN_BAND * 0.5;
+            ui.painter().text(
+                egui::pos2(center.x, y),
+                egui::Align2::CENTER_CENTER,
+                format!("{} ч · план", self.st.plan_hours),
+                egui::FontId::proportional(12.0),
+                Color32::from_rgb(190, 190, 190),
+            );
         }
 
         if self.nudging {
@@ -1526,8 +1691,12 @@ impl App {
                 ui.separator();
                 ui.horizontal(|ui| {
                     for p in [Period::Today, Period::Week, Period::Month] {
-                        if ui.selectable_label(self.period == p, p.name()).clicked() {
+                        if ui.selectable_label(self.period == p, p.name()).clicked()
+                            && self.period != p
+                        {
                             self.period = p;
+                            // без этого список и сумма оставались от прошлого периода
+                            self.refresh();
                         }
                     }
                     ui.label(format!(
@@ -1536,6 +1705,69 @@ impl App {
                         self.total % 60
                     ));
                 });
+
+                // Норма периода: сколько должно быть расписано к сегодняшнему дню.
+                if self.st.plan_hours > 0 {
+                    let (from, to) = self.period_range();
+                    let norm = norm_minutes_for(self.st.plan_hours, from, to);
+                    let left = (norm - self.total).max(0);
+                    ui.horizontal(|ui| {
+                        // коротко: «2:30 / 8:00» — иначе строка не влезает в 380 px
+                        ui.label(format!(
+                            "{}:{} / {}:{}",
+                            self.total / 60,
+                            self.total % 60,
+                            norm / 60,
+                            norm % 60
+                        ));
+                        if self.total >= norm {
+                            ui.colored_label(ARC_OK, "норма закрыта");
+                        } else {
+                            ui.colored_label(
+                                Color32::from_rgb(170, 170, 170),
+                                format!("осталось {}:{}", left / 60, left % 60),
+                            );
+                        }
+                    });
+                    // полоска: оплаченные и внутренние часы внутри нормы
+                    let paid: i64 = self
+                        .rows
+                        .iter()
+                        .filter(|e| !e.internal)
+                        .map(|e| e.minutes)
+                        .sum();
+                    let inner: i64 = self
+                        .rows
+                        .iter()
+                        .filter(|e| e.internal)
+                        .map(|e| e.minutes)
+                        .sum();
+                    let w = ui.available_width().min(360.0);
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 6.0), Sense::hover());
+                    ui.painter().rect_filled(rect, 2.0, Color32::from_rgb(48, 48, 48));
+                    let k = |m: i64| (m as f32 / norm.max(1) as f32).clamp(0.0, 1.0);
+                    let mut x = rect.left();
+                    let w1 = rect.width() * k(paid);
+                    if w1 > 0.0 {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(rect.min, egui::vec2(w1, rect.height())),
+                            2.0,
+                            Color32::from_rgb(95, 212, 122),
+                        );
+                        x += w1;
+                    }
+                    let w2 = (rect.width() * k(inner)).min(rect.right() - x);
+                    if w2 > 0.0 {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(
+                                egui::pos2(x, rect.top()),
+                                egui::vec2(w2, rect.height()),
+                            ),
+                            2.0,
+                            Color32::from_rgb(122, 92, 214),
+                        );
+                    }
+                }
 
                 egui::ScrollArea::vertical()
                     .max_height(150.0)
@@ -1674,6 +1906,38 @@ impl App {
                 }
                 if self.set_tab == 1 {
                 ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("План на месяц, ч:");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.st.plan_hours)
+                                .range(0..=600)
+                                .speed(1.0)
+                                .suffix(" ч"),
+                        )
+                        .changed()
+                    {
+                        self.recalc_plan(Local::now().date_naive());
+                    }
+                });
+                if self.st.plan_hours > 0 {
+                    if ui
+                        .checkbox(&mut self.st.plan_arc, "Дуга-цель на кругляше")
+                        .changed()
+                    {
+                        let size = self.badge_size();
+                        self.last_size = Vec2::ZERO;
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                    }
+                    ui.label(format!(
+                        "Норма к сегодня: {}:{} ч — план разложен по рабочим дням (пн–пт)",
+                        self.plan_norm / 60,
+                        self.plan_norm % 60
+                    ));
+                } else {
+                    ui.label("0 — план не задан, дуги нет");
+                }
                 ui.separator();
                 if ui
                     .checkbox(&mut self.st.sum_show, "Сумма часов сверху над кругляшом")
