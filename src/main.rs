@@ -1,8 +1,16 @@
 #![windows_subsystem = "windows"]
 
+#[cfg(feature = "kanban")]
+mod crm;
+#[cfg(not(feature = "kanban"))]
+#[path = "crm_lite.rs"]
 mod crm;
 mod settings;
 mod tray;
+#[cfg(feature = "kanban")]
+mod web;
+#[cfg(not(feature = "kanban"))]
+#[path = "web_lite.rs"]
 mod web;
 mod win;
 
@@ -123,6 +131,10 @@ const TIME_BAND: f32 = 24.0;
 /// Полоса над кругляшом: сумма записанных часов.
 const SUM_BAND: f32 = 22.0;
 /// Полоса под кругом с планом месяца («184 ч · план»).
+/// Сборка с мини-канбаном (feature `kanban`). Без неё — «лёгкая» версия:
+/// тег и текст, без задач, карточек и локального сервера.
+const KANBAN: bool = cfg!(feature = "kanban");
+
 const PLAN_BAND: f32 = 20.0;
 /// Светло-зелёная дуга: норма закрыта или перекрыта.
 const ARC_OK: Color32 = Color32::from_rgb(168, 230, 163);
@@ -373,9 +385,16 @@ fn period_end(start: NaiveDate) -> NaiveDate {
     add_months(start, 1) - Duration::days(1)
 }
 
-/// Норма минут за отрезок внутри периода: план периода раскладываем
-/// по рабочим дням периода (пн–пт), а не по календарному месяцу.
-fn norm_in_period(
+/// Округление минут в часы по математическим правилам: 29 мин -> 0 ч,
+/// 31 мин -> 1 ч. Для сравнения «дотянул / не дотянул» этого достаточно.
+fn round_hours(min: i64) -> i64 {
+    (min.max(0) + 30) / 60
+}
+
+/// Норма минут за отрезок внутри периода, округлённая до целых часов.
+/// Дневная норма округляется один раз (4,35 ч -> 4 ч), иначе «4 ч 20 м»
+/// превращаются в вечное «чуть-чуть не дотянул».
+fn norm_minutes_rounded(
     plan_hours: i64,
     p0: NaiveDate,
     p1: NaiveDate,
@@ -385,9 +404,10 @@ fn norm_in_period(
     if plan_hours <= 0 {
         return 0;
     }
-    let total_days = workdays_between(p0, p1).max(1);
+    let total = workdays_between(p0, p1).max(1);
     let days = workdays_between(from.max(p0), to.min(p1));
-    plan_hours * 60 * days / total_days
+    let day_h = round_hours(plan_hours * 60 / total);
+    day_h * days * 60
 }
 
 /// Оплачиваемые минуты за период. Внутренние записи (прокрастинация, учёба)
@@ -816,7 +836,7 @@ impl App {
     fn recalc_plan(&mut self, today: chrono::NaiveDate) {
         let p0 = period_start(&self.st, today);
         let p1 = period_end(p0);
-        self.plan_norm = norm_in_period(self.st.plan_hours, p0, p1, p0, today);
+        self.plan_norm = norm_minutes_rounded(self.st.plan_hours, p0, p1, p0, today);
         let from_s = p0.format("%Y-%m-%d").to_string();
         let today_s = today.format("%Y-%m-%d").to_string();
         self.plan_fact = load()
@@ -1040,7 +1060,7 @@ impl App {
             let mut crm_card = self.sel_card.clone();
             let mut crm_item = self.sel_item.clone();
             // не привязано к задаче — создаём её в канбане и сразу пишем id в запись
-            if crm_item.is_empty() {
+            if crm_item.is_empty() && KANBAN {
                 if let Some(p) = self.st.crm_path.clone() {
                     if !p.is_empty() {
                         match crm::auto_task(
@@ -1075,10 +1095,12 @@ impl App {
         self.last_activity = Instant::now();
         self.nudging = false;
         self.refresh();
-        if let Some(p) = self.st.crm_path.clone() {
-            if !p.is_empty() {
-                if let Err(e) = self.sync_crm() {
-                    self.note = e;
+        if KANBAN {
+            if let Some(p) = self.st.crm_path.clone() {
+                if !p.is_empty() {
+                    if let Err(e) = self.sync_crm() {
+                        self.note = e;
+                    }
                 }
             }
         }
@@ -1629,8 +1651,11 @@ impl App {
                     }
                 }
 
-                let cards: Vec<crm::Card> =
-                    self.crm.cards_of(&self.tag).into_iter().cloned().collect();
+                let cards: Vec<crm::Card> = if KANBAN {
+                    self.crm.cards_of(&self.tag).into_iter().cloned().collect()
+                } else {
+                    Vec::new()
+                };
                 if !cards.is_empty() {
                     if self.sel_card.is_empty()
                         || !cards.iter().any(|c| c.id == self.sel_card)
@@ -1826,23 +1851,25 @@ impl App {
                 if self.st.plan_hours > 0 {
                     let (from, to) = self.period_range();
                     let p0 = period_start(&self.st, to);
-                    let norm = norm_in_period(self.st.plan_hours, p0, period_end(p0), from, to);
+                    let norm =
+                        norm_minutes_rounded(self.st.plan_hours, p0, period_end(p0), from, to);
                     ui.horizontal(|ui| {
-                        // коротко: «2:30 / 8:00» — иначе строка не влезает в 380 px
-                        // часы целыми, минуты убраны: «4:18» читалось двояко
-                        let h = self.total.max(0) / 60;
-                        let hn = norm / 60;
-                        ui.label(format!("{} ч / {} ч", h, hn));
-                        if self.total >= norm {
+                        // обе цифры округлены по математике: 29 мин -> 0, 31 мин -> 1 ч.
+                        // Сравнение тоже по округлённым: 5 ч 40 м против 6 ч — это «5 / 6».
+                        let h = round_hours(self.total);
+                        let hn = round_hours(norm);
+                        let left_h = hn - h;
+                        ui.label(format!("{h} ч / {hn} ч"));
+                        if h >= hn {
                             ui.colored_label(ARC_OK, "норма закрыта");
+                        } else if left_h <= 1 && (norm - self.total) < 40 {
+                            let _ = ui.colored_label(
+                                Color32::from_rgb(170, 170, 170),
+                                "чуть-чуть не дотянул",
+                            );
                         } else {
-                            let left_min = norm - self.total;
-                            let tip = if left_min < 60 {
-                                "чуть-чуть не дотянул".to_string()
-                            } else {
-                                format!("не хватает {} ч", left_min / 60)
-                            };
-                            ui.colored_label(Color32::from_rgb(170, 170, 170), tip);
+                            let tip = format!("не хватает {left_h} ч");
+                            let _ = ui.colored_label(Color32::from_rgb(170, 170, 170), tip);
                         }
                     });
                     // полоска: оплаченные и внутренние часы внутри нормы
@@ -2005,7 +2032,12 @@ impl App {
 
                 // Форма выросла: делим на вкладки, низ всегда виден.
                 ui.horizontal(|ui| {
-                    for (i, name) in ["Вид", "Сумма", "Напоминание", "Канбан"]
+                    let tabs: Vec<&str> = if KANBAN {
+                        vec!["Вид", "Сумма", "Напоминание", "Канбан"]
+                    } else {
+                        vec!["Вид", "Сумма", "Напоминание"]
+                    };
+                    for (i, name) in tabs
                         .iter()
                         .enumerate()
                     {
@@ -2053,7 +2085,7 @@ impl App {
                 ui.add(
                     egui::Slider::new(&mut self.st.badge_size, 64.0..=160.0)
                         .integer()
-                        .text("Размер плашки"),
+                        .text("Размер аватара"),
                 );
 
                 ui.add_space(4.0);
@@ -2125,14 +2157,16 @@ impl App {
                                 Instant::now() - std::time::Duration::from_secs(60);
                         }
                     }
+                });
+                {
                     let today = Local::now().date_naive();
                     let p0 = period_start(&self.st, today);
-                    ui.label(format!(
-                        "период {} — {}",
+                    ui.small(format!(
+                        "период: {} — {}",
                         p0.format("%d.%m.%Y"),
                         period_end(p0).format("%d.%m.%Y")
                     ));
-                });
+                }
                 if ui
                     .checkbox(&mut self.st.sum_show, "Сумма часов сверху над кругляшом")
                     .changed()
@@ -2229,7 +2263,7 @@ impl App {
                 }
 
                 }
-                if self.set_tab == 3 {
+                if KANBAN && self.set_tab == 3 {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.label("Канбан клиентов (открывается в браузере):");
@@ -2511,17 +2545,23 @@ mod tests {
             period_end(NaiveDate::from_ymd_opt(2026, 12, 5).unwrap()),
             NaiveDate::from_ymd_opt(2027, 1, 4).unwrap()
         );
-        // 100 ч на декабрь (23 рабочих дня), за 1–3 декабря норма = 3 дня
+        // 100 ч на декабрь (23 рабочих дня): дневная норма 4,35 ч -> 4 ч целыми,
+        // за 1–3 декабря — 12 ч
         let today = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
         assert_eq!(
-            norm_in_period(100, p0, period_end(p0), p0, today),
-            100 * 60 * 3 / 23
+            norm_minutes_rounded(100, p0, period_end(p0), p0, today),
+            12 * 60
         );
-        // за один день — те же 4 ч 20 м, что видел человек
+        // за один день — 4 ч, а не 4 ч 20 м
         assert_eq!(
-            norm_in_period(100, p0, period_end(p0), today, today),
-            100 * 60 / 23
+            norm_minutes_rounded(100, p0, period_end(p0), today, today),
+            4 * 60
         );
+        // округление по математике: 29 мин -> 0 ч, 31 мин -> 1 ч
+        assert_eq!(round_hours(29), 0);
+        assert_eq!(round_hours(30), 1);
+        assert_eq!(round_hours(31), 1);
+        assert_eq!(round_hours(258), 4);
     }
 
     #[test]

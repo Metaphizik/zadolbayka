@@ -32,3 +32,9 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 panic = "abort"
+
+[features]
+# kanban — сборка с мини-канбаном (JSON + локальный сервер страницы).
+# Без неё получается «лёгкая» версия: только учёт часов по тегам.
+default = ["kanban"]
+kanban = []
