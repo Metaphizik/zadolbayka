@@ -310,6 +310,10 @@ fn append(e: &Entry) {
 }
 
 fn main() -> eframe::Result<()> {
+    // второй экземпляр не нужен: он делит файл записей и порт канбана
+    if !win::single_instance() {
+        return Ok(());
+    }
     let st = Settings::load();
 
     // Служебный режим: только выгрузить факт часов в канбан, без окна.
@@ -466,6 +470,13 @@ struct App {
     set_tab: usize,
     /// Поле «с даты» в русском виде: 01.12.2026. В файле храним 2026-12-01.
     since_text: String,
+    /// Где плашка стояла до прыжков в центр (вернуть после записи).
+    jump_home: Option<egui::Pos2>,
+    /// Когда прыгали в последний раз.
+    last_jump: Instant,
+    /// Занят ли микрофон (обновляется раз в 2 секунды).
+    mic_busy: bool,
+    mic_tick: Instant,
     /// Флаг для фонового потока: сейчас мигает напоминание (частые кадры).
     nudge_flag: Arc<AtomicBool>,
 }
@@ -564,6 +575,10 @@ impl App {
             report_date: String::new(),
             set_tab: 0,
             since_text: String::new(),
+            jump_home: None,
+            last_jump: Instant::now(),
+            mic_busy: false,
+            mic_tick: Instant::now(),
             nudge_flag,
         };
         a.refresh();
@@ -689,6 +704,10 @@ impl App {
                 self.last_size = Vec2::ZERO;
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
             }
+            // напоминание снято — плашка возвращается туда, где стояла
+            if let Some(p) = self.jump_home.take() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(p));
+            }
             return;
         }
 
@@ -705,11 +724,48 @@ impl App {
             self.nudge_at = Instant::now();
         }
 
+        // Пока не отписался — раз в N секунд плашка перескакивает в центр
+        // экрана. Идёт созвон (микрофон занят) — не мешаем.
+        if self.nudging && self.st.jump_center {
+            let step = self.st.jump_secs.max(5) as u64;
+            if self.last_jump.elapsed().as_secs() >= step {
+                if self.mic_tick.elapsed().as_secs() >= 2 {
+                    self.mic_busy = win::mic_busy();
+                    self.mic_tick = Instant::now();
+                }
+                if !(self.st.jump_skip_mic && self.mic_busy) {
+                    self.jump_to_center(ctx);
+                }
+                self.last_jump = Instant::now();
+            }
+        } else if self.jump_home.is_some() {
+            if let Some(p) = self.jump_home.take() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(p));
+            }
+        }
+
         if self.nudging {
             ctx.request_repaint();
         }
         self.nudge_flag.store(self.nudging, Ordering::Relaxed);
 
+    }
+
+    /// Поставить плашку в центр рабочей области её монитора.
+    fn jump_to_center(&mut self, ctx: &egui::Context) {
+        let rect = ctx.input(|i| i.viewport().outer_rect);
+        let Some(rect) = rect else { return };
+        if self.jump_home.is_none() {
+            self.jump_home = Some(rect.min);
+        }
+        let c = rect.center();
+        if let Some((x0, y0, x1, y1)) = win::work_area_at(c.x as i32, c.y as i32) {
+            let pos = egui::pos2(
+                (x0 + x1) as f32 / 2.0 - rect.width() / 2.0,
+                (y0 + y1) as f32 / 2.0 - rect.height() / 2.0,
+            );
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+        }
     }
 
     /// Сторож файла CRM: перечитывает, когда файл изменился снаружи.
@@ -1095,13 +1151,24 @@ impl App {
         // напоминание: плавно мигающая красная обводка — внутри круга, чтобы не обрезалась краем окна
         if self.nudging {
             let t = ui.input(|i| i.time) as f32;
-            let k = ((t * 2.2).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-            let alpha = (90.0 + 150.0 * k) as u8;
-            let width = 2.0 + 2.0 * k;
+            let k = ((t * 7.3).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            // Красная пелена поверх аватарки: мигает от 1/4 до 2/3 плотности,
+            // не даёт глазу отдохнуть, но лицо ещё видно.
+            // Всё рисуем внутри круга с отступом 3 px от края окна:
+            // раньше кольцо упиралось в край и выглядело обрезанным.
+            // Окно уже круга на толщину невидимой рамки, поэтому запас 7 px:
+            // кольцо упиралось в край и выглядело обрезанным.
+            let rin = (r - 7.0).max(4.0);
+            ui.painter().circle_filled(
+                center,
+                rin,
+                Color32::from_rgba_unmultiplied(220, 25, 25, (90.0 + 100.0 * k) as u8),
+            );
+            let width = rin * (0.16 + 0.12 * k);
             ui.painter().circle_stroke(
                 center,
-                r - 1.0 - width * 0.5,
-                egui::Stroke::new(width, Color32::from_rgba_unmultiplied(235, 60, 60, alpha)),
+                rin - width * 0.5,
+                egui::Stroke::new(width, Color32::from_rgba_unmultiplied(255, 40, 40, 240)),
             );
         }
 
@@ -1651,6 +1718,44 @@ impl App {
                         }
                     }
                 });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.checkbox(
+                    &mut self.st.jump_center,
+                    "Пока не записано — прыгать плашкой в центр экрана",
+                );
+                if self.st.jump_center {
+                    ui.horizontal(|ui| {
+                        ui.label("каждые");
+                        ui.add(
+                            egui::DragValue::new(&mut self.st.jump_secs)
+                                .range(5..=600)
+                                .suffix(" с"),
+                        );
+                    });
+                    ui.checkbox(&mut self.st.jump_skip_mic, "не прыгать, если микрофон занят");
+                    let mic = win::mic_busy();
+                    ui.colored_label(
+                        if mic {
+                            Color32::from_rgb(230, 180, 80)
+                        } else {
+                            Color32::from_rgb(140, 200, 140)
+                        },
+                        if mic {
+                            "микрофон сейчас занят — созвон, прыжков не будет"
+                        } else {
+                            "микрофон свободен — прыжки будут"
+                        },
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Занятость микрофона читается из реестра Windows, звук не слушаем",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                }
 
                 }
                 if self.set_tab == 3 {

@@ -112,3 +112,41 @@ pub fn work_area_at(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
         }
     }
 }
+
+/// Занят ли микрофон прямо сейчас. Windows пишет это в реестр:
+/// у каждого приложения есть LastUsedTimeStart/LastUsedTimeStop,
+/// и stop == 0 значит «микрофон используется, запись не закрыта».
+pub fn mic_busy() -> bool {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+    let root = winreg::RegKey::predef(HKEY_CURRENT_USER);
+    let path = concat!(
+        r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager",
+        r"\ConsentStore\microphone\NonPackaged"
+    );
+    let Ok(key) = root.open_subkey_with_flags(path, KEY_READ) else {
+        return false;
+    };
+    for name in key.enum_keys().flatten() {
+        let Ok(app) = key.open_subkey_with_flags(&name, KEY_READ) else {
+            continue;
+        };
+        let start: u64 = app.get_value("LastUsedTimeStart").unwrap_or(0);
+        let stop: u64 = app.get_value("LastUsedTimeStop").unwrap_or(1);
+        if start != 0 && stop == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Один экземпляр на пользователя. Второй процесс делит настройки и порт
+/// канбана — окна начинают затирать позицию друг другу.
+pub fn single_instance() -> bool {
+    use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    unsafe {
+        let _ = CreateMutexW(None, true, w!("ZadolbaykaOneInstance"));
+        GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}

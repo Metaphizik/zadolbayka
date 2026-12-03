@@ -37,6 +37,15 @@ pub struct Settings {
     /// Спрашивать «что делал» каждые N минут без записей. 0 — не спрашивать.
     #[serde(default)]
     pub remind_minutes: u32,
+    /// Пока не отписался — прыгать плашкой в центр экрана.
+    #[serde(default = "default_true")]
+    pub jump_center: bool,
+    /// Через сколько секунд прыгать (по умолчанию 15).
+    #[serde(default = "default_jump_secs")]
+    pub jump_secs: u32,
+    /// Не прыгать, когда микрофон занят (идёт созвон).
+    #[serde(default = "default_true")]
+    pub jump_skip_mic: bool,
     /// Значок у задач, созданных автоматически из записи.
     #[serde(default = "default_auto_icon")]
     pub auto_icon: String,
@@ -58,6 +67,10 @@ fn default_auto_icon() -> String {
 
 fn default_day() -> String {
     "day".to_string()
+}
+
+fn default_jump_secs() -> u32 {
+    15
 }
 
 fn default_size() -> f32 {
@@ -82,6 +95,9 @@ impl Default for Settings {
             sum_mode: default_day(),
             sum_since: String::new(),
             remind_minutes: 0,
+            jump_center: true,
+            jump_secs: 15,
+            jump_skip_mic: true,
             auto_icon: default_auto_icon(),
             pos_x: -1,
             pos_y: -1,
