@@ -246,30 +246,6 @@ fn match_clients(list: &[String], query: &str) -> Vec<String> {
 
 /// Собирает факт часов по задачам CRM из записей.
 /// Часы складываются: задача может делаться в несколько приходов.
-/// Разбить длинную строку на строки по n символов — для подсказки, чтобы
-/// она не растягивалась на пол-экрана.
-fn wrap_text(s: &str, n: usize) -> String {
-    // по словам, а не по буквам: иначе слова рвутся посередине
-    let mut out = String::new();
-    let mut width = 0usize;
-    for word in s.split_whitespace() {
-        let w = word.chars().count();
-        if width == 0 {
-            out.push_str(word);
-            width = w;
-        } else if width + 1 + w <= n {
-            out.push(' ');
-            out.push_str(word);
-            width += 1 + w;
-        } else {
-            out.push('\n');
-            out.push_str(word);
-            width = w;
-        }
-    }
-    out
-}
-
 /// Обрезать строку до n букв с многоточием — чтобы список не растягивал окно.
 fn short_text(s: &str, n: usize) -> String {
     let mut it = s.chars();
@@ -1779,23 +1755,22 @@ impl App {
                 if self.st.plan_hours > 0 {
                     let (from, to) = self.period_range();
                     let norm = norm_minutes_for(self.st.plan_hours, from, to);
-                    let left = (norm - self.total).max(0);
                     ui.horizontal(|ui| {
                         // коротко: «2:30 / 8:00» — иначе строка не влезает в 380 px
-                        ui.label(format!(
-                            "{}:{:02} / {}:{:02}",
-                            self.total / 60,
-                            self.total % 60,
-                            norm / 60,
-                            norm % 60
-                        ));
+                        // часы целыми, минуты убраны: «4:18» читалось двояко
+                        let h = self.total.max(0) / 60;
+                        let hn = norm / 60;
+                        ui.label(format!("{} ч / {} ч", h, hn));
                         if self.total >= norm {
                             ui.colored_label(ARC_OK, "норма закрыта");
                         } else {
-                            ui.colored_label(
-                                Color32::from_rgb(170, 170, 170),
-                                format!("осталось {}:{:02}", left / 60, left % 60),
-                            );
+                            let left_min = norm - self.total;
+                            let tip = if left_min < 60 {
+                                "чуть-чуть не дотянул".to_string()
+                            } else {
+                                format!("не хватает {} ч", (left_min + 59) / 60)
+                            };
+                            ui.colored_label(Color32::from_rgb(170, 170, 170), tip);
                         }
                     });
                     // полоска: оплаченные и внутренние часы внутри нормы
