@@ -651,6 +651,15 @@ impl App {
             }
         };
 
+        // подсказки: полупрозрачный фон и мягкая рамка,
+        // иначе плашка закрывает половину формы
+        cc.egui_ctx.all_styles_mut(|st| {
+            st.visuals.window_fill = Color32::from_rgba_unmultiplied(30, 30, 36, 205);
+            st.visuals.window_stroke =
+                egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(110, 110, 125, 130));
+            st.spacing.menu_margin = egui::Margin::same(8);
+        });
+
         let mut a = Self {
             st,
             // --settings: открыть сразу настройки (иконка трея бывает скрыта)
@@ -1508,8 +1517,6 @@ impl App {
         let mut commit = false;
         let mut del = false;
         let mut open_edit: Option<Entry> = None;
-        // полный текст записи под курсором — рисуем плашкой внизу формы
-        let mut hover_full: Option<String> = None;
         Self::shell(ui, "head1");
 
         let editing = self.edit_id.is_some();
@@ -1604,6 +1611,7 @@ impl App {
                             .width(ui.available_width() - 8.0)
                             .selected_text(cur)
                             .show_ui(ui, |ui| {
+                                ui.set_max_width(360.0);
                                 if ui
                                     .selectable_label(self.sel_item.is_empty(), "— без задачи —")
                                     .clicked()
@@ -1616,10 +1624,34 @@ impl App {
                                     } else {
                                         it.task.clone()
                                     };
-                                    if ui
-                                        .selectable_label(self.sel_item == it.id, label)
-                                        .clicked()
-                                    {
+                                    let resp = ui.add(
+                                        egui::Button::selectable(
+                                            self.sel_item == it.id,
+                                            label,
+                                        )
+                                        // длинное название переносим, а не режем:
+                                        // список задач читается целиком
+                                        .wrap_mode(egui::TextWrapMode::Wrap),
+                                    );
+                                    let clicked = resp.clicked();
+                                    // полное название — в подсказке
+                                    resp.on_hover_ui(|ui| {
+                                        ui.set_max_width(340.0);
+                                        ui.label(
+                                            egui::RichText::new(&it.task).size(12.0),
+                                        );
+                                        if it.plan > 0.0 {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "план {:.1} ч",
+                                                    it.plan
+                                                ))
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(170, 170, 180)),
+                                            );
+                                        }
+                                    });
+                                    if clicked {
                                         new_item = Some(it.id.clone());
                                     }
                                 }
@@ -1824,17 +1856,14 @@ impl App {
                                 short_text(&e.what, 70)
                             );
                             // полный текст — в подсказке по наведению
-                            let full = wrap_text(
-                                &format!(
-                                    "{}   {}   {} мин{}
-{}",
-                                    fmt_dt(&e.started),
-                                    e.tag,
-                                    e.minutes,
-                                    if e.internal { " · внутреннее" } else { "" },
-                                    e.what
-                                ),
-                                70,
+                            // egui сам переносит по ширине подсказки
+                            let full = format!(
+                                "{}   {}   {} мин{}\n{}",
+                                fmt_dt(&e.started),
+                                e.tag,
+                                e.minutes,
+                                if e.internal { " · внутреннее" } else { "" },
+                                e.what
                             );
                             let r = ui
                                 .allocate_ui_with_layout(
@@ -1851,47 +1880,20 @@ impl App {
                                     },
                                 )
                                 .inner
-                                .on_hover_text(full.clone());
-                            if r.hovered() {
-                                hover_full = Some(full);
-                            }
+                                .on_hover_ui(|ui| {
+                                    ui.set_max_width(340.0);
+                                    ui.label(
+                                        egui::RichText::new(&full)
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(235, 235, 240)),
+                                    );
+                                });
                             if r.clicked() {
                                 open_edit = Some(e.clone());
                             }
                         }
                     });
             });
-
-        // всплывающая подсказка внутри окна: отдельный слой egui в этом окне
-        // не показывается, поэтому рисуем плашку сами
-        if let Some(t) = hover_full {
-            let screen = ui.ctx().content_rect();
-            let h = 88.0;
-            let rect = egui::Rect::from_min_max(
-                egui::pos2(screen.left() + 8.0, screen.bottom() - h - 8.0),
-                egui::pos2(screen.right() - 8.0, screen.bottom() - 8.0),
-            );
-            let p = ui.painter().clone();
-            p.rect_filled(rect, 6.0, Color32::from_rgb(30, 30, 36));
-            p.rect_stroke(
-                rect,
-                6.0,
-                egui::Stroke::new(1.0, Color32::from_rgb(90, 90, 100)),
-                egui::StrokeKind::Inside,
-            );
-            p.text(
-                rect.left_top() + egui::vec2(8.0, 6.0),
-                egui::Align2::LEFT_TOP,
-                t.lines()
-                    .take(6)
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-                    .join("
-"),
-                egui::FontId::proportional(11.5),
-                Color32::from_rgb(228, 228, 232),
-            );
-        }
 
         if commit {
             self.commit(ui.ctx());
