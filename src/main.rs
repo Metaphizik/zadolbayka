@@ -157,17 +157,25 @@ struct Entry {
     internal: bool,
 }
 
-fn export_csv(year: i32, month: u32) -> Result<String, String> {
-    let prefix = format!("{year}-{month:02}");
-    let rows: Vec<Entry> = load()
+/// Записи за отрезок дат включительно.
+fn rows_between(from_s: &str, to_s: &str) -> Vec<Entry> {
+    load()
         .into_iter()
-        .filter(|e| e.started.starts_with(&prefix))
-        .collect();
+        .filter(|e| {
+            let d = e.started.get(0..10).unwrap_or("");
+            d >= from_s && d <= to_s
+        })
+        .collect()
+}
+
+fn export_csv_range(from_s: &str, to_s: &str, name: &str) -> Result<String, String> {
+    let rows: Vec<Entry> = rows_between(from_s, to_s);
     if rows.is_empty() {
-        return Err(format!("нет записей за {prefix}"));
+        return Err(format!("нет записей за {from_s} — {to_s}"));
     }
     let mut s = String::from("дата;время;тег;минуты;часы;внутр;что делал\n");
     let mut sum = 0i64;
+    let mut paid = 0i64;
     for e in &rows {
         s.push_str(&format!(
             "{};{};{};{};{:.2};{};{}\n",
@@ -180,28 +188,36 @@ fn export_csv(year: i32, month: u32) -> Result<String, String> {
             e.what
         ));
         sum += e.minutes;
+        if !e.internal {
+            paid += e.minutes;
+        }
     }
-    s.push_str(&format!(";;;;{:.2};\n", sum as f64 / 60.0));
-    let name = format!("zadolbayka-{prefix}.csv");
-    let path = out_file(&name);
+    s.push_str(&format!(";;;;{:.2};;итого всех\n", sum as f64 / 60.0));
+    s.push_str(&format!(";;;;{:.2};;итого оплачиваемых\n", paid as f64 / 60.0));
+    let path = out_file(&format!("zadolbayka-{name}.csv"));
     std::fs::write(&path, s).map_err(|e| format!("не записалось: {e}"))?;
     Ok(path.to_string_lossy().to_string())
 }
 
-fn export_md(year: i32, month: u32) -> Result<String, String> {
+fn export_csv(year: i32, month: u32) -> Result<String, String> {
     let prefix = format!("{year}-{month:02}");
-    let rows: Vec<Entry> = load()
-        .into_iter()
-        .filter(|e| e.started.starts_with(&prefix))
-        .collect();
+    export_csv_range(&format!("{prefix}-01"), &format!("{prefix}-31"), &prefix)
+}
+
+fn export_md_range(from_s: &str, to_s: &str, name: &str) -> Result<String, String> {
+    let rows: Vec<Entry> = rows_between(from_s, to_s);
     if rows.is_empty() {
-        return Err(format!("нет записей за {prefix}"));
+        return Err(format!("нет записей за {from_s} — {to_s}"));
     }
     let mut by_tag: std::collections::BTreeMap<String, i64> = Default::default();
+    let mut paid_by_tag: std::collections::BTreeMap<String, i64> = Default::default();
     for e in &rows {
         *by_tag.entry(e.tag.clone()).or_insert(0) += e.minutes;
+        if !e.internal {
+            *paid_by_tag.entry(e.tag.clone()).or_insert(0) += e.minutes;
+        }
     }
-    let mut s = format!("# Задолбайка — {prefix}\n\n");
+    let mut s = format!("# Задолбайка — {from_s} — {to_s}\n\n");
     s.push_str("| Дата | Время | Тег | Мин | Что делал |\n|---|---|---|---|---|\n");
     for e in &rows {
         s.push_str(&format!(
@@ -213,17 +229,32 @@ fn export_md(year: i32, month: u32) -> Result<String, String> {
             e.what
         ));
     }
-    s.push_str("\n## Итого по тегам\n\n| Тег | Часы |\n|---|---|\n");
+    s.push_str("\n## Итого по тегам\n\n| Тег | Часы | Оплачиваемых |\n|---|---|---|\n");
     let mut sum = 0;
+    let mut paid_sum = 0;
     for (t, m) in &by_tag {
-        s.push_str(&format!("| {t} | {:.2} |\n", *m as f64 / 60.0));
+        let paid = paid_by_tag.get(t).copied().unwrap_or(0);
+        s.push_str(&format!(
+            "| {t} | {:.2} | {:.2} |\n",
+            *m as f64 / 60.0,
+            paid as f64 / 60.0
+        ));
         sum += m;
+        paid_sum += paid;
     }
-    s.push_str(&format!("| **Всего** | **{:.2}** |\n", sum as f64 / 60.0));
-    let name = format!("zadolbayka-{prefix}.md");
-    let path = out_file(&name);
+    s.push_str(&format!(
+        "| **Всего** | **{:.2}** | **{:.2}** |\n",
+        sum as f64 / 60.0,
+        paid_sum as f64 / 60.0
+    ));
+    let path = out_file(&format!("zadolbayka-{name}.md"));
     std::fs::write(&path, s).map_err(|e| format!("не записалось: {e}"))?;
     Ok(path.to_string_lossy().to_string())
+}
+
+fn export_md(year: i32, month: u32) -> Result<String, String> {
+    let prefix = format!("{year}-{month:02}");
+    export_md_range(&format!("{prefix}-01"), &format!("{prefix}-31"), &prefix)
 }
 
 fn new_id() -> u64 {
@@ -294,22 +325,69 @@ fn workdays_between(from: NaiveDate, to: NaiveDate) -> i64 {
     n
 }
 
-/// Норма минут за отрезок: план месяца разложен по рабочим дням месяца.
-/// Если план не задан — норма 0 (никаких полос и сравнений не показываем).
-fn norm_minutes_for(plan_hours: i64, from: NaiveDate, to: NaiveDate) -> i64 {
+/// Прибавить месяцы к дате (31 января + 1 месяц -> 28/29 февраля).
+fn add_months(d: NaiveDate, n: i64) -> NaiveDate {
     use chrono::Datelike;
+    let mut y = d.year() as i64;
+    let mut m = d.month() as i64 + n;
+    while m > 12 {
+        m -= 12;
+        y += 1;
+    }
+    while m < 1 {
+        m += 12;
+        y -= 1;
+    }
+    let y = y as i32;
+    let m = m as u32;
+    let day = d.day().min(days_in_month(y, m));
+    NaiveDate::from_ymd_opt(y, m, day).unwrap_or(d)
+}
+
+/// Сколько дней в месяце (31 / 30 / 28 / 29). Без рекурсии — иначе от
+/// add_months к самому себе получался переполненный стек и падение при старте.
+fn days_in_month(y: i32, m: u32) -> u32 {
+    let next = match m {
+        12 => NaiveDate::from_ymd_opt(y + 1, 1, 1),
+        _ => NaiveDate::from_ymd_opt(y, m + 1, 1),
+    };
+    let first = NaiveDate::from_ymd_opt(y, m, 1);
+    match (first, next) {
+        (Some(a), Some(b)) => (b - a).num_days() as u32,
+        _ => 30,
+    }
+}
+
+/// Начало текущего периода. Человек задаёт его сам: день закрытия прошлого
+/// периода (5–10 число), поэтому период плавающий, не календарный месяц.
+/// Не задано — считаем с 1-го числа текущего месяца.
+fn period_start(st: &Settings, today: NaiveDate) -> NaiveDate {
+    use chrono::Datelike;
+    NaiveDate::parse_from_str(st.sum_since.trim(), "%Y-%m-%d").unwrap_or_else(|_| {
+        NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today)
+    })
+}
+
+/// Конец периода: день перед следующим закрытием, то есть начало + 1 месяц - 1 день.
+fn period_end(start: NaiveDate) -> NaiveDate {
+    add_months(start, 1) - Duration::days(1)
+}
+
+/// Норма минут за отрезок внутри периода: план периода раскладываем
+/// по рабочим дням периода (пн–пт), а не по календарному месяцу.
+fn norm_in_period(
+    plan_hours: i64,
+    p0: NaiveDate,
+    p1: NaiveDate,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> i64 {
     if plan_hours <= 0 {
         return 0;
     }
-    let m0 = NaiveDate::from_ymd_opt(from.year(), from.month(), 1).unwrap_or(from);
-    let m1 = match from.month() {
-        12 => NaiveDate::from_ymd_opt(from.year() + 1, 1, 1),
-        m => NaiveDate::from_ymd_opt(from.year(), m + 1, 1),
-    }
-    .unwrap_or(to);
-    let in_month = workdays_between(m0, m1 - Duration::days(1)).max(1);
-    let days = workdays_between(from, to);
-    plan_hours * 60 * days / in_month
+    let total_days = workdays_between(p0, p1).max(1);
+    let days = workdays_between(from.max(p0), to.min(p1));
+    plan_hours * 60 * days / total_days
 }
 
 /// Оплачиваемые минуты за период. Внутренние записи (прокрастинация, учёба)
@@ -701,16 +779,7 @@ impl App {
 
     fn refresh(&mut self) {
         let today = Local::now().date_naive();
-        let from = match self.period {
-            Period::Today => today,
-            Period::Week => today - Duration::days(6),
-            Period::Month => NaiveDate::from_ymd_opt(
-                chrono::Datelike::year(&today),
-                chrono::Datelike::month(&today),
-                1,
-            )
-            .unwrap_or(today),
-        };
+        let from = self.period_from(today);
         let today_s = today.format("%Y-%m-%d").to_string();
         let from_s = from.format("%Y-%m-%d").to_string();
         self.rows = load()
@@ -726,34 +795,36 @@ impl App {
         self.recalc_sum();
     }
 
+    /// Начало выбранного периода. Неделя — 7 дней, но не раньше начала
+    /// периода; месяц — от заданной даты закрытия прошлого периода.
+    fn period_from(&self, today: NaiveDate) -> NaiveDate {
+        let start = period_start(&self.st, today);
+        match self.period {
+            Period::Today => today,
+            Period::Week => (today - Duration::days(6)).max(start),
+            Period::Month => start,
+        }
+    }
+
     /// Начало и конец выбранного периода (по сегодняшний день).
     fn period_range(&self) -> (NaiveDate, NaiveDate) {
         let today = Local::now().date_naive();
-        let from = match self.period {
-            Period::Today => today,
-            Period::Week => today - Duration::days(6),
-            Period::Month => NaiveDate::from_ymd_opt(
-                chrono::Datelike::year(&today),
-                chrono::Datelike::month(&today),
-                1,
-            )
-            .unwrap_or(today),
-        };
-        (from, today)
+        (self.period_from(today), today)
     }
 
     /// Норма к сегодня и факт месяца — для дуги на кругляше.
     fn recalc_plan(&mut self, today: chrono::NaiveDate) {
-        use chrono::Datelike;
-        self.plan_norm = norm_minutes_for(
-            self.st.plan_hours,
-            NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today),
-            today,
-        );
-        let ym = today.format("%Y-%m").to_string();
+        let p0 = period_start(&self.st, today);
+        let p1 = period_end(p0);
+        self.plan_norm = norm_in_period(self.st.plan_hours, p0, p1, p0, today);
+        let from_s = p0.format("%Y-%m-%d").to_string();
+        let today_s = today.format("%Y-%m-%d").to_string();
         self.plan_fact = load()
             .iter()
-            .filter(|e| e.started.get(0..7) == Some(ym.as_str()))
+            .filter(|e| {
+                let d = e.started.get(0..10).unwrap_or("");
+                d >= from_s.as_str() && d <= today_s.as_str()
+            })
             .map(|e| e.minutes)
             .sum();
     }
@@ -1754,7 +1825,8 @@ impl App {
                 // Норма периода: сколько должно быть расписано к сегодняшнему дню.
                 if self.st.plan_hours > 0 {
                     let (from, to) = self.period_range();
-                    let norm = norm_minutes_for(self.st.plan_hours, from, to);
+                    let p0 = period_start(&self.st, to);
+                    let norm = norm_in_period(self.st.plan_hours, p0, period_end(p0), from, to);
                     ui.horizontal(|ui| {
                         // коротко: «2:30 / 8:00» — иначе строка не влезает в 380 px
                         // часы целыми, минуты убраны: «4:18» читалось двояко
@@ -1768,7 +1840,7 @@ impl App {
                             let tip = if left_min < 60 {
                                 "чуть-чуть не дотянул".to_string()
                             } else {
-                                format!("не хватает {} ч", (left_min + 59) / 60)
+                                format!("не хватает {} ч", left_min / 60)
                             };
                             ui.colored_label(Color32::from_rgb(170, 170, 170), tip);
                         }
@@ -1880,6 +1952,24 @@ impl App {
             self.edit_id = None;
             self.set_view(ui.ctx(), View::Badge);
         }
+    }
+
+    /// Выгрузка за текущий отчётный период (от даты начала до сегодня).
+    fn do_export_period(&mut self, as_md: bool) {
+        let today = Local::now().date_naive();
+        let p0 = period_start(&self.st, today);
+        let from_s = p0.format("%Y-%m-%d").to_string();
+        let to_s = today.format("%Y-%m-%d").to_string();
+        let name = format!("{from_s}_{to_s}");
+        let r = if as_md {
+            export_md_range(&from_s, &to_s, &name)
+        } else {
+            export_csv_range(&from_s, &to_s, &name)
+        };
+        self.note = match r {
+            Ok(p) => format!("готово: {p}"),
+            Err(e) => e,
+        };
     }
 
     fn do_export(&mut self, year: i32, month: u32, as_md: bool) {
@@ -2016,6 +2106,33 @@ impl App {
                     ui.label("0 — план не задан, дуги нет");
                 }
                 ui.separator();
+                // начало отчётного периода = день, когда закрыл прошлый месяц
+                ui.horizontal(|ui| {
+                    ui.label("Начало периода:");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.since_text)
+                                .desired_width(110.0)
+                                .hint_text("05.12.2026"),
+                        )
+                        .changed()
+                    {
+                        if let Some(iso) = ru_to_iso(&self.since_text) {
+                            self.st.sum_since = iso;
+                            let today = Local::now().date_naive();
+                            self.recalc_plan(today);
+                            self.sum_tick =
+                                Instant::now() - std::time::Duration::from_secs(60);
+                        }
+                    }
+                    let today = Local::now().date_naive();
+                    let p0 = period_start(&self.st, today);
+                    ui.label(format!(
+                        "период {} — {}",
+                        p0.format("%d.%m.%Y"),
+                        period_end(p0).format("%d.%m.%Y")
+                    ));
+                });
                 if ui
                     .checkbox(&mut self.st.sum_show, "Сумма часов сверху над кругляшом")
                     .changed()
@@ -2046,26 +2163,6 @@ impl App {
                             self.sum_tick = Instant::now() - std::time::Duration::from_secs(60);
                         }
                     });
-                    if self.st.sum_mode == "since" {
-                        ui.horizontal(|ui| {
-                            ui.label("с");
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.since_text)
-                                        .desired_width(110.0)
-                                        .hint_text("01.12.2026"),
-                                )
-                                .changed()
-                            {
-                                if let Some(iso) = ru_to_iso(&self.since_text) {
-                                    self.st.sum_since = iso;
-                                }
-                                self.sum_tick =
-                                    Instant::now() - std::time::Duration::from_secs(60);
-                            }
-                            ui.label("по сегодня");
-                        });
-                    }
                 }
 
                 }
@@ -2203,7 +2300,24 @@ impl App {
 
                 ui.add_space(6.0);
                 ui.separator();
-                ui.label("Выгрузка за месяц:");
+                // период — то же окно, что и на кругляше: от даты начала до сегодня
+                let today = Local::now().date_naive();
+                let p0 = period_start(&self.st, today);
+                let (p0s, p1s) = (
+                    p0.format("%d.%m.%Y").to_string(),
+                    period_end(p0).format("%d.%m.%Y").to_string(),
+                );
+                ui.label(format!("Период: {p0s} — {p1s}"));
+                ui.horizontal(|ui| {
+                    if ui.button("Выгрузить период CSV").clicked() {
+                        self.do_export_period(false);
+                    }
+                    if ui.button("Markdown").clicked() {
+                        self.do_export_period(true);
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label("Выгрузка за календарный месяц:");
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(&mut self.exp_year).range(2020..=2100));
                     ui.label("год");
@@ -2386,6 +2500,28 @@ mod tests {
         assert!(match_clients(&list, "  ").is_empty());
         // новый клиент ничем не мешает
         assert!(match_clients(&list, "НовыйКлиент").is_empty());
+    }
+
+    #[test]
+    fn период_и_норма_по_дате_начала() {
+        let p0 = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        // конец периода — день перед следующим закрытием
+        assert_eq!(period_end(p0), NaiveDate::from_ymd_opt(2026, 12, 31).unwrap());
+        assert_eq!(
+            period_end(NaiveDate::from_ymd_opt(2026, 12, 5).unwrap()),
+            NaiveDate::from_ymd_opt(2027, 1, 4).unwrap()
+        );
+        // 100 ч на декабрь (23 рабочих дня), за 1–3 декабря норма = 3 дня
+        let today = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        assert_eq!(
+            norm_in_period(100, p0, period_end(p0), p0, today),
+            100 * 60 * 3 / 23
+        );
+        // за один день — те же 4 ч 20 м, что видел человек
+        assert_eq!(
+            norm_in_period(100, p0, period_end(p0), today, today),
+            100 * 60 / 23
+        );
     }
 
     #[test]

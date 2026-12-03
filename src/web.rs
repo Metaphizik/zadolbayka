@@ -208,7 +208,7 @@ fn mtime_ms(p: &Path) -> u128 {
 }
 
 fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &str) -> std::io::Result<()> {
-    write_head(s, code, ctype, body.as_bytes().len())?;
+    write_head(s, code, ctype, body.len())?;
     s.write_all(body.as_bytes())
 }
 
