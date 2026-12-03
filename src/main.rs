@@ -144,6 +144,9 @@ struct Entry {
     /// к какой задаче карточки (id пункта items)
     #[serde(default)]
     crm_item: String,
+    /// внутреннее дело (прокрастинация, учёба): в оплачиваемые часы не идёт
+    #[serde(default)]
+    internal: bool,
 }
 
 fn export_csv(year: i32, month: u32) -> Result<String, String> {
@@ -155,16 +158,17 @@ fn export_csv(year: i32, month: u32) -> Result<String, String> {
     if rows.is_empty() {
         return Err(format!("нет записей за {prefix}"));
     }
-    let mut s = String::from("дата;время;тег;минуты;часы;что делал\n");
+    let mut s = String::from("дата;время;тег;минуты;часы;внутр;что делал\n");
     let mut sum = 0i64;
     for e in &rows {
         s.push_str(&format!(
-            "{};{};{};{};{:.2};{}\n",
+            "{};{};{};{};{:.2};{};{}\n",
             fmt_dt(&e.started[0..10]),
             &e.started[11..],
             e.tag,
             e.minutes,
             e.minutes as f64 / 60.0,
+            if e.internal { "внутр" } else { "" },
             e.what
         ));
         sum += e.minutes;
@@ -234,6 +238,19 @@ fn match_clients(list: &[String], query: &str) -> Vec<String> {
 
 /// Собирает факт часов по задачам CRM из записей.
 /// Часы складываются: задача может делаться в несколько приходов.
+/// Оплачиваемые минуты за период. Внутренние записи (прокрастинация, учёба)
+/// в сумму не идут, но остаются в файле, CSV и канбане.
+fn sum_billable(entries: &[Entry], from: &str, to: &str) -> i64 {
+    entries
+        .iter()
+        .filter(|e| {
+            let d = e.started.get(0..10).unwrap_or("");
+            !e.internal && d >= from && d <= to
+        })
+        .map(|e| e.minutes)
+        .sum()
+}
+
 fn build_facts(entries: &[Entry]) -> Vec<crm::Fact> {
     let mut groups: std::collections::BTreeMap<(String, String), (f64, Vec<serde_json::Value>)> =
         Default::default();
@@ -470,6 +487,8 @@ struct App {
     set_tab: usize,
     /// Поле «с даты» в русском виде: 01.12.2026. В файле храним 2026-12-01.
     since_text: String,
+    /// Запись «внутреннее»: пишется в канбан, но не в оплачиваемые часы.
+    internal: bool,
     /// Где плашка стояла до прыжков в центр (вернуть после записи).
     jump_home: Option<egui::Pos2>,
     /// Когда прыгали в последний раз.
@@ -575,6 +594,7 @@ impl App {
             report_date: String::new(),
             set_tab: 0,
             since_text: String::new(),
+            internal: false,
             jump_home: None,
             last_jump: Instant::now(),
             mic_busy: false,
@@ -632,14 +652,7 @@ impl App {
         };
         let from_s = from.format("%Y-%m-%d").to_string();
         let today_s = today.format("%Y-%m-%d").to_string();
-        let mins: i64 = load()
-            .iter()
-            .filter(|e| {
-                let d = e.started.get(0..10).unwrap_or("");
-                d >= from_s.as_str() && d <= today_s.as_str()
-            })
-            .map(|e| e.minutes)
-            .sum();
+        let mins = sum_billable(&load(), &from_s, &today_s);
         // формат «Ч:ММ» — коротко и однозначно в узкой плашке
         self.sum_text = format!("{}:{:02} ч", mins / 60, mins % 60);
         self.sum_tick = Instant::now();
@@ -806,6 +819,11 @@ impl App {
     }
 
     fn commit(&mut self, ctx: &egui::Context) {
+        // «внутреннее» всегда идёт на клиента «Внутреннее» — одной карточкой в канбане
+        if self.internal {
+            self.tag = "Внутреннее".to_string();
+        }
+        let client = self.tag.trim().to_string();
         // клиент обязателен: без него запись не пишем
         if self.tag.trim().is_empty() {
             self.note = "Укажи клиента: без него запись не сохраняется".into();
@@ -820,6 +838,7 @@ impl App {
                     e.what = self.what.trim().to_string();
                     e.crm_card = self.sel_card.clone();
                     e.crm_item = self.sel_item.clone();
+                    e.internal = self.internal;
                 }
             }
             save_all(&all);
@@ -833,7 +852,7 @@ impl App {
                     if !p.is_empty() {
                         match crm::auto_task(
                             std::path::Path::new(&p),
-                            self.tag.trim(),
+                            &client,
                             self.what.trim(),
                             &self.st.auto_icon,
                         ) {
@@ -850,7 +869,8 @@ impl App {
                 id: new_id(),
                 started: start.format("%Y-%m-%d %H:%M").to_string(),
                 minutes: self.minutes,
-                tag: self.tag.trim().to_string(),
+                internal: self.internal,
+                tag: client.to_string(),
                 what: self.what.trim().to_string(),
                 source: "manual".into(),
                 crm_card,
@@ -888,6 +908,7 @@ impl App {
         self.edit_started = e.started.clone();
         self.minutes = e.minutes;
         self.tag = e.tag.clone();
+        self.internal = e.internal;
         self.what = e.what.clone();
         self.sel_card = e.crm_card.clone();
         self.sel_item = e.crm_item.clone();
@@ -1313,11 +1334,23 @@ impl App {
                     ui.add_space(2.0);
                 }
 
-                ui.label("Тег / клиент:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.tag)
-                        .desired_width(ui.available_width()),
-                );
+                if ui
+                    .checkbox(&mut self.internal, "Внутреннее — в оплачиваемые часы не идёт")
+                    .changed()
+                    && self.internal
+                    && self.tag.trim().is_empty()
+                {
+                    self.tag = "Внутреннее".to_string();
+                }
+                if self.internal {
+                    ui.label("Клиент: Внутреннее");
+                } else {
+                    ui.label("Тег / клиент:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.tag)
+                            .desired_width(ui.available_width()),
+                    );
+                }
 
                 // ---- подсказки клиентов из мини-CRM ----
                 // Список не жёсткий: пишешь что угодно, совпадения предлагаются.
@@ -1963,6 +1996,7 @@ mod tests {
             source: "manual".into(),
             crm_card: String::new(),
             crm_item: String::new(),
+            internal: false,
         });
         append(&Entry {
             id: 2,
@@ -1973,6 +2007,7 @@ mod tests {
             source: "manual".into(),
             crm_card: String::new(),
             crm_item: String::new(),
+            internal: false,
         });
 
         let v = load();
@@ -2013,6 +2048,25 @@ mod tests {
     }
 
     #[test]
+    fn внутренние_часы_не_в_сумме() {
+        let mk = |internal: bool, minutes: i64| Entry {
+            id: 0,
+            started: "2026-12-02 10:00".into(),
+            minutes,
+            internal,
+            tag: "x".into(),
+            what: String::new(),
+            source: "manual".into(),
+            crm_card: String::new(),
+            crm_item: String::new(),
+        };
+        let e = vec![mk(false, 60), mk(true, 120), mk(false, 30)];
+        assert_eq!(sum_billable(&e, "2026-12-01", "2026-12-31"), 90);
+        // вне периода не считаем
+        assert_eq!(sum_billable(&e, "2026-12-03", "2026-12-31"), 0);
+    }
+
+    #[test]
     fn часы_складываются_по_приходам() {
         let mk = |id: u64, minutes: i64, what: &str| Entry {
             id,
@@ -2023,6 +2077,7 @@ mod tests {
             source: "manual".into(),
             crm_card: "1700000000003".into(),
             crm_item: "31".into(),
+            internal: false,
         };
         let e = vec![mk(1, 90, "первый приход"), mk(2, 60, "второй приход")];
         let facts = build_facts(&e);
