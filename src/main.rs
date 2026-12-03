@@ -246,6 +246,41 @@ fn match_clients(list: &[String], query: &str) -> Vec<String> {
 
 /// Собирает факт часов по задачам CRM из записей.
 /// Часы складываются: задача может делаться в несколько приходов.
+/// Разбить длинную строку на строки по n символов — для подсказки, чтобы
+/// она не растягивалась на пол-экрана.
+fn wrap_text(s: &str, n: usize) -> String {
+    // по словам, а не по буквам: иначе слова рвутся посередине
+    let mut out = String::new();
+    let mut width = 0usize;
+    for word in s.split_whitespace() {
+        let w = word.chars().count();
+        if width == 0 {
+            out.push_str(word);
+            width = w;
+        } else if width + 1 + w <= n {
+            out.push(' ');
+            out.push_str(word);
+            width += 1 + w;
+        } else {
+            out.push('\n');
+            out.push_str(word);
+            width = w;
+        }
+    }
+    out
+}
+
+/// Обрезать строку до n букв с многоточием — чтобы список не растягивал окно.
+fn short_text(s: &str, n: usize) -> String {
+    let mut it = s.chars();
+    let head: String = it.by_ref().take(n).collect();
+    if it.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 /// Дуга окружности как ломаная: концы остаются острыми (без закруглений).
 fn paint_arc(
     painter: &egui::Painter,
@@ -1473,6 +1508,8 @@ impl App {
         let mut commit = false;
         let mut del = false;
         let mut open_edit: Option<Entry> = None;
+        // полный текст записи под курсором — рисуем плашкой внизу формы
+        let mut hover_full: Option<String> = None;
         Self::shell(ui, "head1");
 
         let editing = self.edit_id.is_some();
@@ -1714,7 +1751,7 @@ impl App {
                     ui.horizontal(|ui| {
                         // коротко: «2:30 / 8:00» — иначе строка не влезает в 380 px
                         ui.label(format!(
-                            "{}:{} / {}:{}",
+                            "{}:{:02} / {}:{:02}",
                             self.total / 60,
                             self.total % 60,
                             norm / 60,
@@ -1725,7 +1762,7 @@ impl App {
                         } else {
                             ui.colored_label(
                                 Color32::from_rgb(170, 170, 170),
-                                format!("осталось {}:{}", left / 60, left % 60),
+                                format!("осталось {}:{:02}", left / 60, left % 60),
                             );
                         }
                     });
@@ -1774,24 +1811,87 @@ impl App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
+                        // иначе длинная строка «что делал» растягивает форму
+                        // и карточка ввода уезжает за край окна
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        let w = ui.available_width();
                         for e in &self.rows {
                             let text = format!(
                                 "{}  {}  {} мин  {}",
                                 fmt_dt(&e.started),
                                 e.tag,
                                 e.minutes,
-                                e.what
+                                short_text(&e.what, 70)
                             );
-                            let r = ui.selectable_label(
-                                self.edit_id == Some(e.id),
-                                text,
+                            // полный текст — в подсказке по наведению
+                            let full = wrap_text(
+                                &format!(
+                                    "{}   {}   {} мин{}
+{}",
+                                    fmt_dt(&e.started),
+                                    e.tag,
+                                    e.minutes,
+                                    if e.internal { " · внутреннее" } else { "" },
+                                    e.what
+                                ),
+                                70,
                             );
+                            let r = ui
+                                .allocate_ui_with_layout(
+                                    egui::vec2(w, 0.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Button::selectable(
+                                                self.edit_id == Some(e.id),
+                                                text,
+                                            )
+                                            .truncate(),
+                                        )
+                                    },
+                                )
+                                .inner
+                                .on_hover_text(full.clone());
+                            if r.hovered() {
+                                hover_full = Some(full);
+                            }
                             if r.clicked() {
                                 open_edit = Some(e.clone());
                             }
                         }
                     });
             });
+
+        // всплывающая подсказка внутри окна: отдельный слой egui в этом окне
+        // не показывается, поэтому рисуем плашку сами
+        if let Some(t) = hover_full {
+            let screen = ui.ctx().content_rect();
+            let h = 88.0;
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(screen.left() + 8.0, screen.bottom() - h - 8.0),
+                egui::pos2(screen.right() - 8.0, screen.bottom() - 8.0),
+            );
+            let p = ui.painter().clone();
+            p.rect_filled(rect, 6.0, Color32::from_rgb(30, 30, 36));
+            p.rect_stroke(
+                rect,
+                6.0,
+                egui::Stroke::new(1.0, Color32::from_rgb(90, 90, 100)),
+                egui::StrokeKind::Inside,
+            );
+            p.text(
+                rect.left_top() + egui::vec2(8.0, 6.0),
+                egui::Align2::LEFT_TOP,
+                t.lines()
+                    .take(6)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+                    .join("
+"),
+                egui::FontId::proportional(11.5),
+                Color32::from_rgb(228, 228, 232),
+            );
+        }
 
         if commit {
             self.commit(ui.ctx());
@@ -1931,7 +2031,7 @@ impl App {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
                     }
                     ui.label(format!(
-                        "Норма к сегодня: {}:{} ч — план разложен по рабочим дням (пн–пт)",
+                        "Норма к сегодня: {}:{:02} ч — план разложен по рабочим дням (пн–пт)",
                         self.plan_norm / 60,
                         self.plan_norm % 60
                     ));
