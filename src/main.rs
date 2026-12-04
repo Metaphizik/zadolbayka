@@ -866,8 +866,8 @@ impl App {
         let from_s = from.format("%Y-%m-%d").to_string();
         let today_s = today.format("%Y-%m-%d").to_string();
         let mins = sum_billable(&load(), &from_s, &today_s);
-        // формат «Ч:ММ» — коротко и однозначно в узкой плашке
-        self.sum_text = format!("{}:{:02} ч", mins / 60, mins % 60);
+        // «2 ч 50 м»: двоеточие читалось как время суток и как доли часа
+        self.sum_text = format!("{} ч {:02} м", mins / 60, mins % 60);
         self.sum_tick = Instant::now();
     }
 
@@ -2130,7 +2130,7 @@ impl App {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
                     }
                     ui.label(format!(
-                        "Норма к сегодня: {}:{:02} ч — план разложен по рабочим дням (пн–пт)",
+                        "Норма к сегодня: {} ч {:02} м — план разложен по рабочим дням (пн–пт)",
                         self.plan_norm / 60,
                         self.plan_norm % 60
                     ));
