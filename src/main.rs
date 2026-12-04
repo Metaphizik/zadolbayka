@@ -135,6 +135,27 @@ const SUM_BAND: f32 = 22.0;
 const KANBAN: bool = cfg!(feature = "kanban");
 
 const PLAN_BAND: f32 = 20.0;
+/// Вписать окно размера `size` в рабочий стол `area`, начав от `base`.
+/// Если окно вылезает за край — сдвигаем внутрь, но не дальше края.
+fn clamp_into(base: egui::Pos2, size: Vec2, area: (i32, i32, i32, i32)) -> egui::Pos2 {
+    let (left, top, right, bottom) = area;
+    let mut nx = base.x as i32;
+    let mut ny = base.y as i32;
+    if nx + size.x as i32 > right {
+        nx = right - size.x as i32;
+    }
+    if ny + size.y as i32 > bottom {
+        ny = bottom - size.y as i32;
+    }
+    if nx < left {
+        nx = left;
+    }
+    if ny < top {
+        ny = top;
+    }
+    egui::pos2(nx as f32, ny as f32)
+}
+
 /// Светло-зелёная дуга: норма закрыта или перекрыта.
 const ARC_OK: Color32 = Color32::from_rgb(168, 230, 163);
 /// Серая дуга: до нормы ещё не дошёл.
@@ -673,6 +694,8 @@ struct App {
     /// Занят ли микрофон (обновляется раз в 2 секунды).
     mic_busy: bool,
     mic_tick: Instant,
+    /// Тестовый показ напоминания из настроек: не гаснет по времени.
+    nudge_test: bool,
     /// Флаг для фонового потока: сейчас мигает напоминание (частые кадры).
     nudge_flag: Arc<AtomicBool>,
 }
@@ -785,6 +808,7 @@ impl App {
             since_text: String::new(),
             internal: false,
             jump_home: None,
+            nudge_test: false,
             last_jump: Instant::now(),
             mic_busy: false,
             mic_tick: Instant::now(),
@@ -902,6 +926,10 @@ impl App {
             && work
             && self.running.is_none()
             && self.view == View::Badge;
+        // тестовый показ из настроек работает и вечером, и с нулевым периодом
+        if self.nudge_test {
+            allowed = true;
+        }
 
         // сводка за день в 18:00 показывается один раз, даже если режим выключен
         if !allowed && summary_due && self.running.is_none() && self.view == View::Badge {
@@ -1134,9 +1162,15 @@ impl App {
 
     fn set_view(&mut self, ctx: &egui::Context, v: View) {
         let prev = self.view;
-        // уходя с кругляша — запоминаем его место, чтобы вернуть после формы
+        // уходя с кругляша — запоминаем его место, чтобы вернуть после формы.
+        // Во время напоминания окно стоит в центре экрана, поэтому правильное
+        // место — jump_home (куда плашка прыгнула изначально).
         if prev == View::Badge && v != View::Badge {
-            self.badge_pos = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
+            self.badge_pos = self
+                .jump_home
+                .take()
+                .or(self.badge_pos)
+                .or_else(|| ctx.input(|i| i.viewport().outer_rect.map(|r| r.min)));
         }
         // размер формы, до которого дотянули руками — запоминаем на будущее
         if prev == View::Panel && v != View::Panel {
@@ -1175,12 +1209,33 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(p));
             }
         } else {
-            self.place_within_monitor(ctx, size);
+            // раскрываемся от места кругляша, а не от того, где окно оказалось
+            let base = self
+                .badge_pos
+                .or_else(|| ctx.input(|i| i.viewport().outer_rect.map(|r| r.min)));
+            match base {
+                Some(b) => {
+                    let p = self.fit_pos(ctx, b, size);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(p));
+                }
+                None => self.place_within_monitor(ctx, size),
+            }
         }
     }
 
     /// Ставит окно формы так, чтобы оно целиком уместилось в мониторе, где сейчас кругляш.
     /// Если у правого края — сдвигаем влево, у нижнего — вверх.
+    /// Подтянуть позицию окна, чтобы оно влезло в рабочий стол своего монитора.
+    fn fit_pos(&self, _ctx: &egui::Context, base: egui::Pos2, size: Vec2) -> egui::Pos2 {
+        let half = (self.st.badge_size * 0.5) as i32;
+        let cx = base.x as i32 + half;
+        let cy = base.y as i32 + half;
+        let Some(area) = win::work_area_at(cx, cy) else {
+            return base;
+        };
+        clamp_into(base, size, area)
+    }
+
     fn place_within_monitor(&mut self, ctx: &egui::Context, size: Vec2) {
         let Some(cur) = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min)) else {
             return;
@@ -1560,10 +1615,12 @@ impl App {
             let b2 = ui.interact(right, ui.scope_id().with("nudge-snooze"), Sense::click());
             if b1.clicked() {
                 self.nudging = false;
+                self.nudge_test = false;
                 self.edit_id = None;
                 self.set_view(ui.ctx(), View::Panel);
             } else if b2.clicked() {
                 self.nudging = false;
+                self.nudge_test = false;
                 self.snooze_until =
                     Some(Instant::now() + std::time::Duration::from_secs(15 * 60));
                 let size = self.badge_size();
@@ -2302,6 +2359,17 @@ impl App {
                     egui::Slider::new(&mut self.st.remind_minutes, 0..=180)
                         .text("мин без записей (0 — выкл)"),
                 );
+                if ui
+                    .button("Показать напоминание сейчас (проверка)")
+                    .clicked()
+                {
+                    self.set_view(ui.ctx(), View::Badge);
+                    self.nudging = true;
+                    self.nudge_test = true;
+                    self.nudge_at = Instant::now();
+                    self.nudge_flag.store(true, Ordering::Relaxed);
+                    self.last_activity = Instant::now();
+                }
                 ui.horizontal(|ui| {
                     ui.label("значок авто-задач:");
                     let mut icon = self.st.auto_icon.clone();
@@ -2667,6 +2735,23 @@ mod tests {
         assert_eq!(round_hours(30), 1);
         assert_eq!(round_hours(31), 1);
         assert_eq!(round_hours(258), 4);
+    }
+
+    #[test]
+    fn форма_не_уезжает_за_край_экрана() {
+        // кругляш у правого нижнего края: форма прижимается к краю, а не улетает
+        let area = (1920, 0, 3840, 1080);
+        let p = clamp_into(egui::pos2(3700.0, 950.0), egui::vec2(539.0, 700.0), area);
+        assert_eq!(p, egui::pos2(3301.0, 380.0));
+
+        // кругляш в середине своего монитора: позиция не меняется
+        let wide = (0, 0, 3840, 1080);
+        let p2 = clamp_into(egui::pos2(1200.0, 300.0), egui::vec2(539.0, 700.0), wide);
+        assert_eq!(p2, egui::pos2(1200.0, 300.0));
+
+        // левый верхний край: прижимается к нулю
+        let p3 = clamp_into(egui::pos2(-40.0, -20.0), egui::vec2(539.0, 700.0), area);
+        assert_eq!(p3, egui::pos2(1920.0, 0.0));
     }
 
     #[test]
