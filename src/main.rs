@@ -625,6 +625,8 @@ struct App {
     last_size: Vec2,
     /// Где стоял кругляш до открытия формы — туда же возвращаем после закрытия.
     badge_pos: Option<egui::Pos2>,
+    /// Что тянем сейчас за край окна: (правый край, нижний край).
+    grip: Option<(bool, bool)>,
     avatar: Option<egui::TextureHandle>,
     avatar_src: (f32, f32),
     _tray: Option<tray::Tray>,
@@ -754,6 +756,7 @@ impl App {
             pos_tick: Instant::now(),
             last_size: Vec2::ZERO,
             badge_pos: None,
+            grip: None,
             avatar: None,
             avatar_src: (1.0, 1.0),
             _tray: tray_icon,
@@ -1595,58 +1598,77 @@ impl App {
         full
     }
 
-    /// Ползунок в правом нижнем углу формы: тянем — окно меняет размер,
-    /// как обычное окно Windows. Своя ручка, потому что у окна без заголовка
-    /// системных зон захвата нет.
-    fn resize_grip(&mut self, ui: &mut egui::Ui) {
-        let full = ui.max_rect();
-        let side = 18.0;
-        let grip = egui::Rect::from_min_size(
-            egui::pos2(full.right() - side, full.bottom() - side),
-            egui::vec2(side, side),
-        );
-        let resp = ui.interact(grip, ui.scope_id().with("rz_grip"), Sense::drag());
-        let hot = resp.hovered() || resp.dragged();
-        let col = if hot {
-            Color32::from_rgb(225, 225, 225)
-        } else {
-            Color32::from_rgb(110, 110, 110)
-        };
-        {
-            let p = ui.painter();
-            for i in 0..3 {
-                let o = 4.0 + i as f32 * 4.0;
-                p.line_segment(
-                    [
-                        egui::pos2(grip.right() - o, grip.bottom() - 2.0),
-                        egui::pos2(grip.right() - 2.0, grip.bottom() - o),
-                    ],
-                    egui::Stroke::new(1.2, col),
-                );
+    /// Ручка размера окна: правый нижний угол и края формы. Работает через
+    /// Context и слой Foreground, поэтому не зависит от раскладки содержимого.
+    fn resize_grip(&mut self, ctx: &egui::Context) {
+        if self.view != View::Panel {
+            self.grip = None;
+            return;
+        }
+        let screen = ctx.content_rect();
+        let zone = 12.0;
+        let pos = ctx.input(|i| i.pointer.interact_pos());
+        let (mut on_r, mut on_b) = (false, false);
+        if let Some(p) = pos {
+            on_r = screen.right() - p.x <= zone;
+            on_b = screen.bottom() - p.y <= zone;
+        }
+        let hot = self.grip.is_some() || (on_r && on_b);
+
+        // курсор подсказывает, что тут можно тянуть
+        if self.grip.is_some() || on_r && on_b {
+            ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+        } else if on_r {
+            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        } else if on_b {
+            ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+
+        if ctx.input(|i| i.pointer.primary_pressed()) && (on_r || on_b) {
+            self.grip = Some((on_r, on_b));
+        }
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            if self.grip.take().is_some() {
+                if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
+                    self.st.panel_w = r.width();
+                    self.st.panel_h = r.height();
+                    let _ = self.st.save();
+                }
             }
         }
-        if hot {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
-        }
-        if resp.dragged() {
-            let d = ui.input(|i| i.pointer.delta());
-            let cur = ui
-                .ctx()
-                .input(|i| i.viewport().inner_rect.map(|r| r.size()))
+        if let Some((r, b)) = self.grip {
+            let d = ctx.input(|i| i.pointer.delta());
+            let cur = ctx
+                .input(|i| i.viewport().inner_rect.map(|x| x.size()))
                 .unwrap_or(egui::vec2(380.0, 540.0));
             let ns = egui::vec2(
-                (cur.x + d.x).clamp(340.0, 1800.0),
-                (cur.y + d.y).clamp(420.0, 1400.0),
+                if r { (cur.x + d.x).clamp(340.0, 1800.0) } else { cur.x },
+                if b { (cur.y + d.y).clamp(420.0, 1400.0) } else { cur.y },
             );
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::InnerSize(ns));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(ns));
+            ctx.request_repaint();
         }
-        if resp.drag_stopped() {
-            if let Some(r) = ui.ctx().input(|i| i.viewport().inner_rect) {
-                self.st.panel_w = r.width();
-                self.st.panel_h = r.height();
-                let _ = self.st.save();
-            }
+
+        // сам значок: три чёрточки в правом нижнем углу
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("rz_grip_mark"),
+        ));
+        let col = if hot {
+            egui::Color32::from_rgb(235, 235, 235)
+        } else {
+            egui::Color32::from_rgb(150, 150, 150)
+        };
+        let (right, bottom) = (screen.right() - 3.0, screen.bottom() - 3.0);
+        for i in 0..3 {
+            let o = 4.0 + i as f32 * 4.0;
+            painter.line_segment(
+                [
+                    egui::pos2(right - o, bottom),
+                    egui::pos2(right, bottom - o),
+                ],
+                egui::Stroke::new(1.4, col),
+            );
         }
     }
 
@@ -2520,9 +2542,7 @@ impl eframe::App for App {
             View::Settings => self.settings_ui(ui),
         }
 
-        if self.view == View::Panel {
-            self.resize_grip(ui);
-        }
+        self.resize_grip(ui.ctx());
 
         if self.running.is_some() {
             ui.ctx()
