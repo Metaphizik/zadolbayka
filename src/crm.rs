@@ -165,6 +165,39 @@ pub struct Fact {
 /// Ищет месячную карточку клиента; если её нет — создаёт новую в первой стадии.
 /// Возвращает (id карточки, id задачи) — их надо записать в саму запись,
 /// иначе факт часов не найдёт задачу.
+/// Месяц по-русски, в именительном падеже.
+fn month_ru(m: u32) -> &'static str {
+    match m {
+        1 => "январь",
+        2 => "февраль",
+        3 => "март",
+        4 => "апрель",
+        5 => "май",
+        6 => "июнь",
+        7 => "июль",
+        8 => "август",
+        9 => "сентябрь",
+        10 => "октябрь",
+        11 => "ноябрь",
+        _ => "декабрь",
+    }
+}
+
+/// Имя месячной карточки: «Внутреннее — декабрь 2026».
+pub fn card_title_for(client: &str, now: chrono::DateTime<chrono::Local>) -> String {
+    format!(
+        "{} — {} {}",
+        client.trim(),
+        month_ru(chrono::Datelike::month(&now)),
+        chrono::Datelike::year(&now)
+    )
+}
+
+/// Архивная стадия: в неё новые часы не пишем.
+fn is_archive(stage: &str) -> bool {
+    stage.trim().eq_ignore_ascii_case("Архив")
+}
+
 pub fn auto_task(path: &Path, client: &str, what: &str, icon: &str) -> Result<(String, String), String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("файл канбана не читается: {e}"))?;
@@ -204,11 +237,20 @@ pub fn auto_task(path: &Path, client: &str, what: &str, icon: &str) -> Result<(S
         .and_then(|c| c.as_array_mut())
         .ok_or("в файле канбана нет списка cards")?;
 
+    // Месячная карточка зовётся «Тег — декабрь 2026». Ищем её среди неархивных.
+    // Старое правило (monthly + точное имя) оставлено для клиентских карточек.
+    let now = chrono::Local::now();
+    let month_card = card_title_for(client, now);
+
     let mut found: Option<usize> = None;
     for (i, c) in cards.iter().enumerate() {
         let name = c.get("name").and_then(|x| x.as_str()).unwrap_or("").trim();
         let monthly = c.get("monthly").and_then(|x| x.as_bool()).unwrap_or(false);
-        if monthly && name.eq_ignore_ascii_case(client) {
+        let stage = c.get("stage").and_then(|x| x.as_str()).unwrap_or("");
+        if is_archive(stage) {
+            continue;
+        }
+        if name.eq_ignore_ascii_case(&month_card) || (monthly && name.eq_ignore_ascii_case(client)) {
             found = Some(i);
             break;
         }
@@ -237,13 +279,13 @@ pub fn auto_task(path: &Path, client: &str, what: &str, icon: &str) -> Result<(S
         let id_num = chrono::Local::now().timestamp_millis();
         cards.push(serde_json::json!({
             "id": id_num,
-            "name": client,
+            "name": month_card,
             "stage": first_stage,
             "deadline": "",
             "items": [{"id": item_id, "task": task_title, "notes": "", "hours": 0}],
             "x": 40,
             "y": 40,
-            "monthly": false
+            "monthly": true
         }));
         id_num.to_string()
     };
@@ -344,14 +386,97 @@ mod tests {
         assert!(items[0]["task"].as_str().unwrap().contains("🕳️"));
         assert_eq!(items[0]["id"].as_str().unwrap(), item);
 
-        // клиента нет — создаётся новая карточка в первой стадии
+        // клиента нет — создаётся месячная карточка в первой стадии
         let (card2, _) = auto_task(&p, "Новый", "звонок", "🕳️").unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         let last = v["cards"].as_array().unwrap().last().unwrap();
-        assert_eq!(last["name"].as_str().unwrap(), "Новый");
+        let want = card_title_for("Новый", chrono::Local::now());
+        assert_eq!(last["name"].as_str().unwrap(), want);
         assert_eq!(last["stage"].as_str().unwrap(), "позвонить");
-        assert_eq!(last["monthly"].as_bool().unwrap(), false);
+        assert_eq!(last["monthly"].as_bool().unwrap(), true);
         assert_eq!(last["id"].to_string(), card2);
+    }
+
+    /// Прогон на копии боевого файла: ZDB_CANBAN=<путь> cargo test живой_файл -- --nocapture
+    #[test]
+    fn живой_файл_если_задан() {
+        let Some(src) = std::env::var_os("ZDB_CANBAN") else {
+            return;
+        };
+        let dir = std::env::temp_dir().join("zdb_live");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("kanban.json");
+        std::fs::copy(&src, &p).unwrap();
+
+        let before: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let before_cards = before["cards"].as_array().unwrap().len();
+
+        let (c1, _) = auto_task(&p, "Внутреннее", "прогон 1", "🕳️").unwrap();
+        let (c2, _) = auto_task(&p, "Внутреннее", "прогон 2", "🕳️").unwrap();
+        assert_eq!(c1, c2, "две записи должны лечь в одну карточку");
+
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let cards = after["cards"].as_array().unwrap();
+        println!("карточек было {} стало {}", before_cards, cards.len());
+        let want = card_title_for("Внутреннее", chrono::Local::now());
+        for c in cards {
+            if c["name"].as_str().unwrap_or("").contains("Внутреннее") {
+                println!(
+                    "  {} | стадия {} | задач {}",
+                    c["name"].as_str().unwrap(),
+                    c["stage"].as_str().unwrap_or(""),
+                    c["items"].as_array().map(|a| a.len()).unwrap_or(0)
+                );
+            }
+        }
+        let mine: Vec<&Value> = cards.iter().filter(|c| c["name"] == want).collect();
+        assert_eq!(mine.len(), 1, "месячная карточка должна быть одна");
+        assert_eq!(cards.len(), before_cards, "новых карточек быть не должно");
+        let tasks: Vec<String> = mine[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["task"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(
+            tasks.iter().filter(|t| t.contains("прогон")).count(),
+            2,
+            "должны появиться обе новые задачи"
+        );
+    }
+
+    #[test]
+    fn внутренние_часы_в_одну_месячную_карточку() {
+        let dir = std::env::temp_dir().join("zdb_internal");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("kanban.json");
+        let store = serde_json::json!({
+            "cards": [
+                {"id": 1, "name": "Внутреннее", "monthly": false, "stage": "В оценке", "items": []},
+                {"id": 2, "name": "Внутреннее — ноябрь 2026", "monthly": true, "stage": "Архив", "items": []}
+            ],
+            "stages": [{"name": "В оценке"}, {"name": "В работе"}, {"name": "Архив"}]
+        });
+        std::fs::write(&p, serde_json::to_string(&store).unwrap()).unwrap();
+
+        let (c1, _) = auto_task(&p, "Внутреннее", "первая", "🕳️").unwrap();
+        let (c2, _) = auto_task(&p, "Внутреннее", "вторая", "🕳️").unwrap();
+        assert_eq!(c1, c2, "обе записи должны лечь в одну карточку");
+
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let cards = v["cards"].as_array().unwrap();
+        let now = chrono::Local::now();
+
+        // старая безымянная (без месяца) не переиспользуется, архивная тоже
+        let mine: Vec<&Value> = cards
+            .iter()
+            .filter(|c| c["name"].as_str().unwrap() == card_title_for("Внутреннее", now))
+            .collect();
+        assert_eq!(mine.len(), 1, "должна быть ровно одна месячная карточка");
+        assert_eq!(mine[0]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(mine[0]["stage"].as_str().unwrap(), "В оценке");
+        assert_ne!(mine[0]["id"].to_string(), "2", "в архивную писать нельзя");
+        assert_eq!(cards.iter().filter(|c| c["name"] == "Внутреннее").count(), 1);
     }
 
     #[test]
