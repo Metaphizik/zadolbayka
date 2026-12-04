@@ -1595,6 +1595,61 @@ impl App {
         full
     }
 
+    /// Ползунок в правом нижнем углу формы: тянем — окно меняет размер,
+    /// как обычное окно Windows. Своя ручка, потому что у окна без заголовка
+    /// системных зон захвата нет.
+    fn resize_grip(&mut self, ui: &mut egui::Ui) {
+        let full = ui.max_rect();
+        let side = 18.0;
+        let grip = egui::Rect::from_min_size(
+            egui::pos2(full.right() - side, full.bottom() - side),
+            egui::vec2(side, side),
+        );
+        let resp = ui.interact(grip, ui.scope_id().with("rz_grip"), Sense::drag());
+        let hot = resp.hovered() || resp.dragged();
+        let col = if hot {
+            Color32::from_rgb(225, 225, 225)
+        } else {
+            Color32::from_rgb(110, 110, 110)
+        };
+        {
+            let p = ui.painter();
+            for i in 0..3 {
+                let o = 4.0 + i as f32 * 4.0;
+                p.line_segment(
+                    [
+                        egui::pos2(grip.right() - o, grip.bottom() - 2.0),
+                        egui::pos2(grip.right() - 2.0, grip.bottom() - o),
+                    ],
+                    egui::Stroke::new(1.2, col),
+                );
+            }
+        }
+        if hot {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+        }
+        if resp.dragged() {
+            let d = ui.input(|i| i.pointer.delta());
+            let cur = ui
+                .ctx()
+                .input(|i| i.viewport().inner_rect.map(|r| r.size()))
+                .unwrap_or(egui::vec2(380.0, 540.0));
+            let ns = egui::vec2(
+                (cur.x + d.x).clamp(340.0, 1800.0),
+                (cur.y + d.y).clamp(420.0, 1400.0),
+            );
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::InnerSize(ns));
+        }
+        if resp.drag_stopped() {
+            if let Some(r) = ui.ctx().input(|i| i.viewport().inner_rect) {
+                self.st.panel_w = r.width();
+                self.st.panel_h = r.height();
+                let _ = self.st.save();
+            }
+        }
+    }
+
     fn panel(&mut self, ui: &mut egui::Ui) {
         let mut close = false;
         let mut commit = false;
@@ -1928,7 +1983,7 @@ impl App {
                 }
 
                 // история забирает остаток высоты: тянешь окно выше — видно больше дней
-                let hist_h = (ui.available_height() - 6.0).max(80.0);
+                let hist_h = (ui.available_height() - 22.0).max(80.0);
                 egui::ScrollArea::vertical()
                     .max_height(hist_h)
                     .auto_shrink([false, false])
@@ -2454,7 +2509,7 @@ impl eframe::App for App {
         if self.hwnd != 0 && (size - self.last_size).length() > 0.5 {
             self.last_size = size;
             let h = win::make(self.hwnd as *mut std::ffi::c_void);
-            win::fix_frame(h, self.view != View::Badge);
+            win::fix_frame(h);
             win::no_shadow(h);
             win::clip_top_line(h);
         }
@@ -2463,6 +2518,10 @@ impl eframe::App for App {
             View::Badge => self.badge(ui),
             View::Panel => self.panel(ui),
             View::Settings => self.settings_ui(ui),
+        }
+
+        if self.view == View::Panel {
+            self.resize_grip(ui);
         }
 
         if self.running.is_some() {

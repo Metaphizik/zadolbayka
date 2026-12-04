@@ -24,20 +24,17 @@ fn valid(hwnd: HWND) -> bool {
 
 /// Снимает невидимую рамку окна: без этого клиентская область не совпадает
 /// с физическим размером, и попадание мышью съезжает относительно картинки.
-/// Убирает заголовок и рамку. `resizable` оставляет тонкую рамку, за которую
-/// окно тянется мышью как обычное окно Windows (форма записи, настройки).
-pub fn fix_frame(hwnd: HWND, resizable: bool) {
+/// Убирает заголовок и рамку. Окно без заголовка системных зон захвата не имеет,
+/// поэтому размер меняется своим ползунком в правом нижнем углу (см. `resize_grip`).
+pub fn fix_frame(hwnd: HWND) {
     if !valid(hwnd) {
         return;
     }
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        let mut style = (style
+        let style = (style
             & !(WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_SYSMENU.0))
             | WS_POPUP.0;
-        if resizable {
-            style |= WS_THICKFRAME.0;
-        }
         SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
         let _ = SetWindowPos(
             hwnd,
