@@ -24,7 +24,6 @@ use eframe::egui;
 use egui::{Color32, Sense, Vec2};
 use settings::Settings;
 
-const PANEL: Vec2 = Vec2::new(380.0, 540.0);
 const SETTINGS: Vec2 = Vec2::new(400.0, 800.0);
 const HEAD: f32 = 30.0;
 const DB_FILE: &str = "entries.jsonl";
@@ -1136,15 +1135,30 @@ impl App {
         if prev == View::Badge && v != View::Badge {
             self.badge_pos = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
         }
+        // размер формы, до которого дотянули руками — запоминаем на будущее
+        if prev == View::Panel && v != View::Panel {
+            if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
+                if r.width() >= 300.0 && r.height() >= 300.0 {
+                    self.st.panel_w = r.width();
+                    self.st.panel_h = r.height();
+                    let _ = self.st.save();
+                }
+            }
+        }
 
         self.view = v;
         let size = match v {
             View::Badge => self.badge_size(),
-            View::Panel => PANEL,
+            View::Panel => Vec2::new(
+                self.st.panel_w.max(340.0),
+                self.st.panel_h.max(420.0),
+            ),
             View::Settings => SETTINGS,
         };
         self.last_size = Vec2::ZERO;
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        // форму тянем за угол как обычное окно, кругляш — нет
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(v != View::Badge));
 
         if v == View::Settings {
             self.since_text = iso_to_ru(&self.st.sum_since);
@@ -1794,10 +1808,11 @@ impl App {
 
                 ui.add_space(4.0);
                 ui.label("Что сделал:");
-                let te = ui.add(
-                    egui::TextEdit::multiline(&mut self.what)
-                        .desired_width(ui.available_width())
-                        .desired_rows(3),
+                // поле растёт вместе с окном: минимум 3 строки, дальше — доля остатка
+                let field_h = (ui.available_height() * 0.30).clamp(64.0, 320.0);
+                let te = ui.add_sized(
+                    egui::vec2(ui.available_width(), field_h),
+                    egui::TextEdit::multiline(&mut self.what).desired_width(f32::INFINITY),
                 );
                 if te.has_focus() {
                     let (enter, shift) = ui.input(|i| {
@@ -1912,8 +1927,10 @@ impl App {
                     }
                 }
 
+                // история забирает остаток высоты: тянешь окно выше — видно больше дней
+                let hist_h = (ui.available_height() - 6.0).max(80.0);
                 egui::ScrollArea::vertical()
-                    .max_height(150.0)
+                    .max_height(hist_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
@@ -2437,7 +2454,7 @@ impl eframe::App for App {
         if self.hwnd != 0 && (size - self.last_size).length() > 0.5 {
             self.last_size = size;
             let h = win::make(self.hwnd as *mut std::ffi::c_void);
-            win::fix_frame(h);
+            win::fix_frame(h, self.view != View::Badge);
             win::no_shadow(h);
             win::clip_top_line(h);
         }

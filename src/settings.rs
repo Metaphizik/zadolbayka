@@ -55,6 +55,11 @@ pub struct Settings {
     /// Значок у задач, созданных автоматически из записи.
     #[serde(default = "default_auto_icon")]
     pub auto_icon: String,
+    /// Размер окна формы записи (пиксели) — возвращаем тот, до которого тянули.
+    #[serde(default = "default_panel_w")]
+    pub panel_w: f32,
+    #[serde(default = "default_panel_h")]
+    pub panel_h: f32,
     /// Где стоял кругляш по горизонтали (-1 — ещё не запоминали).
     #[serde(default = "default_pos")]
     pub pos_x: i32,
@@ -77,6 +82,14 @@ fn default_day() -> String {
 
 fn default_jump_secs() -> u32 {
     15
+}
+
+fn default_panel_w() -> f32 {
+    380.0
+}
+
+fn default_panel_h() -> f32 {
+    540.0
 }
 
 fn default_size() -> f32 {
@@ -107,6 +120,8 @@ impl Default for Settings {
             plan_hours: 0,
             plan_arc: true,
             auto_icon: default_auto_icon(),
+            panel_w: default_panel_w(),
+            panel_h: default_panel_h(),
             pos_x: -1,
             pos_y: -1,
         }
