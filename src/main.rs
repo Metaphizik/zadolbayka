@@ -2473,6 +2473,15 @@ impl App {
                 }
 
                 ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Задолбайка {} · {} сборка",
+                        env!("CARGO_PKG_VERSION"),
+                        if KANBAN { "полная" } else { "лёгкая" }
+                    ))
+                    .small()
+                    .weak(),
+                );
                 if ui.button("Сохранить настройки").clicked() {
                     self.st.save();
                     self.note = match self.st.apply_autostart() {
