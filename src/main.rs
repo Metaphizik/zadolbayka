@@ -5,6 +5,10 @@ mod crm;
 #[cfg(not(feature = "kanban"))]
 #[path = "crm_lite.rs"]
 mod crm;
+#[cfg(feature = "kanban")]
+mod b24;
+#[cfg(feature = "kanban")]
+mod http;
 mod settings;
 mod tray;
 #[cfg(feature = "kanban")]
@@ -519,11 +523,55 @@ fn append(e: &Entry) {
 }
 
 fn main() -> eframe::Result<()> {
+    let st = Settings::load();
+
+    // Служебный режим: забрать задачи из Битрикс24 в файл канбана, без окна.
+    // Второй экземпляр не мешает: окно не нужно, файл канбана приложение не держит.
+    if std::env::args().any(|a| a == "--b24-pull") {
+        let Some(path) = st.crm_path.clone() else {
+            say("в настройках не указан файл канбана");
+            return Ok(());
+        };
+        match b24::pull(std::path::Path::new(&path)) {
+            Ok(s) => say(&format!(
+                "Б24: всего {}, новых {}, обновлено {}, месячных {}",
+                s.total, s.added, s.updated, s.monthly
+            )),
+            Err(e) => say(&format!("Б24: ошибка: {e}")),
+        }
+        return Ok(());
+    }
+
+    // Служебный режим: только сервер канбана, без окна и без мьютекса.
+    // Для проверок страницы и ручек на стенде, когда основное приложение уже запущено.
+    if std::env::args().any(|a| a == "--serve") {
+        let crm = st
+            .crm_path
+            .clone()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| exe_dir().join("канбан-клиенты.json"));
+        let html = st
+            .html_path
+            .clone()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| exe_dir().join("Канбан клиентов.html"));
+        let ctx = web::Ctx {
+            crm: Arc::new(Mutex::new(crm)),
+            html: Arc::new(Mutex::new(html)),
+        };
+        match web::start(ctx) {
+            Ok(p) => say(&format!("сервер канбана: http://127.0.0.1:{p}/")),
+            Err(e) => say(&format!("сервер не поднялся: {e}")),
+        }
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
+
     // второй экземпляр не нужен: он делит файл записей и порт канбана
     if !win::single_instance() {
         return Ok(());
     }
-    let st = Settings::load();
 
     // Служебный режим: только выгрузить факт часов в канбан, без окна.
     // Нужен для проверки и для запуска синка руками из консоли.

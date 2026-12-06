@@ -66,6 +66,57 @@ pub struct Settings {
     /// Где стоял кругляш по вертикали (-1 — ещё не запоминали).
     #[serde(default = "default_pos")]
     pub pos_y: i32,
+
+    // ---- Битрикс24 ----
+    /// Корень вебхука: https://портал/rest/<id>/<токен>/
+    #[serde(default)]
+    pub b24_base: String,
+    /// Идти в мок вместо портала. Пока всегда true: в живой Б24 не пишем.
+    #[serde(default = "default_true")]
+    pub b24_mock: bool,
+    /// Адрес мока (в режиме b24_mock).
+    #[serde(default = "default_b24_mock_base")]
+    pub b24_mock_base: String,
+    /// Группа задач в Б24, из которой читаем.
+    #[serde(default = "default_b24_group")]
+    pub b24_group_id: i64,
+    /// Ответственный (я) — по нему фильтр.
+    #[serde(default = "default_b24_user")]
+    pub b24_user_id: i64,
+    /// Какие статусы задач читаем. 5 «выполнено» и 6 «отложено» сюда не входят.
+    #[serde(default = "default_b24_statuses")]
+    pub b24_statuses: Vec<i64>,
+    /// Постоянные клиенты: у них месячные задачи.
+    #[serde(default = "default_b24_clients")]
+    pub b24_clients: Vec<String>,
+    /// Разрешить запись в живой Б24 (списание часов, статусы). По умолчанию нет.
+    #[serde(default)]
+    pub b24_write: bool,
+}
+
+fn default_b24_mock_base() -> String {
+    "http://127.0.0.1:8792/rest/mock/".to_string()
+}
+
+fn default_b24_group() -> i64 {
+    1
+}
+
+fn default_b24_user() -> i64 {
+    12
+}
+
+fn default_b24_statuses() -> Vec<i64> {
+    vec![1, 2, 3, 4]
+}
+
+fn default_b24_clients() -> Vec<String> {
+    vec![
+        "Волгаполимер".to_string(),
+        "Никон".to_string(),
+        "Коннект".to_string(),
+        "АСТЗ".to_string(),
+    ]
 }
 
 fn default_pos() -> i32 {
@@ -124,6 +175,14 @@ impl Default for Settings {
             panel_h: default_panel_h(),
             pos_x: -1,
             pos_y: -1,
+            b24_base: String::new(),
+            b24_mock: true,
+            b24_mock_base: default_b24_mock_base(),
+            b24_group_id: 1,
+            b24_user_id: 12,
+            b24_statuses: default_b24_statuses(),
+            b24_clients: default_b24_clients(),
+            b24_write: false,
         }
     }
 }

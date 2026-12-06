@@ -1,0 +1,3651 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Канбан клиентов</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #0f172a;
+    --card: #1e293b;
+    --card-hover: #263449;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --border: #334155;
+    --accent: #3b82f6;
+    --danger: #f87171;
+    --input-bg: #0f172a;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+    background: var(--bg); color: var(--text);
+    min-height: 100vh;
+    display: flex; flex-direction: column;
+  }
+  .topbar {
+    background: var(--card); border-bottom: 1px solid var(--border);
+    padding: 10px 16px; display: flex; align-items: center; gap: 12px;
+    position: sticky; top: 0; z-index: 100; flex-wrap: wrap;
+  }
+  .topbar h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  .topbar .stats { display: flex; gap: 8px; font-size: 13px; color: var(--muted); margin-left: auto; }
+  .topbar .stats b { color: var(--text); }
+  /* ползунки волны мигания — прямо в шапке */
+  .wave-ctl {
+    display: flex; align-items: center; gap: 10px;
+    padding: 4px 10px; border: 1px solid var(--border); border-radius: 10px;
+    background: rgba(255,255,255,0.03); font-size: 11px; color: var(--muted);
+  }
+  .wave-ctl .wc-t {
+    font-size: 10px; font-weight: 700; letter-spacing: .6px;
+    text-transform: uppercase; color: var(--text); opacity: .8;
+  }
+  .wave-ctl label { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .wave-ctl input[type=range] {
+    -webkit-appearance: none; appearance: none;
+    width: 72px; height: 4px; margin: 0; padding: 0;
+    border-radius: 2px; background: #334155; cursor: pointer;
+  }
+  .wave-ctl input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none;
+    width: 12px; height: 12px; border-radius: 50%;
+    background: #fff; border: 2px solid var(--accent);
+  }
+  .wave-ctl input[type=range]::-moz-range-thumb {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: #fff; border: 2px solid var(--accent);
+  }
+  .wave-ctl i {
+    font-style: normal; color: var(--text); font-variant-numeric: tabular-nums;
+    min-width: 30px; text-align: right;
+  }
+  .btn {
+    background: var(--accent); color: #fff; border: none; border-radius: 8px;
+    padding: 8px 14px; font-size: 14px; cursor: pointer; font-weight: 500;
+  }
+  .btn:hover { filter: brightness(1.15); }
+  .btn.ghost { background: transparent; border: 1px solid var(--border); color: var(--text); }
+
+  .board-wrap {
+    position: relative;
+    flex: 1;
+    overflow: hidden;
+    min-height: 0;
+  }
+  .board {
+    position: absolute;
+    top: 34px; left: 0;
+    width: 5000px;
+    height: 5000px;
+    transform-origin: 0 0;
+    background-color: var(--bg);
+    background-image: radial-gradient(rgba(148,163,184,0.25) 1px, transparent 1px);
+    background-size: 24px 24px;
+  }
+  .zoom-controls {
+    position: absolute; bottom: 16px; right: 16px;
+    display: flex; align-items: center; gap: 6px;
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 4px 8px; z-index: 60;
+  }
+  .zoom-controls button {
+    background: transparent; border: none; color: var(--text);
+    font-size: 18px; cursor: pointer; width: 26px; height: 26px; border-radius: 6px;
+  }
+  .zoom-controls button:hover { background: rgba(255,255,255,0.1); }
+  .zoom-controls span { font-size: 12px; color: var(--muted); min-width: 42px; text-align: center; }
+  /* пунктирные зоны стадий */
+  .zone {
+    position: absolute; top: 0; bottom: 0;
+    border-right: 1px dashed rgba(148,163,184,0.35);
+    background: rgba(59,130,246,0.03);
+    transition: background .15s;
+  }
+  .zone:last-child { border-right: none; }
+  .zone.drag-over { background: rgba(59,130,246,0.10); }
+  /* горизонтальная стадия: полоса во всю ширину над колонками */
+  .zone.zone-horiz { border-right: none; }
+  .zone.zone-horiz.drag-over { filter: brightness(1.6); }
+  /* хендл изменения ширины зоны — только узкая полоса у верхнего края,
+     чтобы не цеплять его при панораме доски */
+  .zone-resize {
+    position: absolute; top: 0; right: -4px;
+    height: 40px; width: 10px; cursor: ew-resize; z-index: 10;
+  }
+  /* насечка, чтобы полосу было видно (толщина задаётся в JS — постоянная на экране) */
+  .zone-resize::after {
+    content: ''; position: absolute; left: 50%; top: var(--grip-in, 6px); bottom: var(--grip-in, 6px);
+    width: var(--grip-w, 2px); margin-left: calc(var(--grip-w, 2px) / -2);
+    border-radius: 1px;
+    background: rgba(148,163,184,0.55); transition: background .15s;
+  }
+  .zone-resize:hover { background: rgba(255,255,255,0.10); }
+  .zone-resize:hover::after { background: rgba(148,163,184,0.85); }
+  .zone-resize.dragging { background: rgba(59,130,246,0.30); }
+  .zone-resize.dragging::after { background: #60a5fa; }
+
+  /* свободное позиционирование карточек */
+  .card {
+    position: absolute;
+    width: 240px;
+    background: var(--card); border-radius: 8px; padding: 10px 12px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.4); cursor: grab;
+    border-left: 3px solid var(--muted);
+    transition: box-shadow .15s, background .15s;
+    z-index: 5;
+    touch-action: none;
+    transform-origin: center center;
+  }
+  /* карточка — контейнер: при сужении контент сам пропадает (как сворачивание окна) */
+  .card {
+    container-type: inline-size;
+  }
+  /* увеличение карточки при наведении: контент растёт, чтобы видеть написанное */
+  .card.hovering {
+    z-index: 60;
+    box-shadow: 0 8px 30px rgba(0,0,0,0.55);
+  }
+  /* выделение пачкой (Ctrl+клик): синяя рамка вокруг карточки */
+  .card.selected {
+    outline: 2px solid #60a5fa;
+    outline-offset: 3px;
+    box-shadow: 0 0 0 5px rgba(96,165,250,0.15), 0 6px 22px rgba(0,0,0,0.5);
+  }
+  /* квадрат выделения, который тянется по пустому месту */
+  .marquee {
+    position: fixed; z-index: 300; pointer-events: none;
+    border: 1px dashed rgba(96,165,250,0.95);
+    background: rgba(96,165,250,0.12);
+    border-radius: 2px;
+  }
+  .topbar .sel-count {
+    font-size: 13px; color: #93c5fd;
+    background: rgba(96,165,250,0.12);
+    border: 1px solid rgba(96,165,250,0.45);
+    border-radius: 8px; padding: 2px 8px;
+  }
+  .topbar .sel-count b { color: #dbeafe; }
+  /* подсветка «фонариком»: светится место под курсором, а не вся карточка */
+  .card::after {
+    content: ''; position: absolute; inset: 0; border-radius: 8px;
+    background: radial-gradient(circle 140px at var(--mx, 50%) var(--my, 50%), rgba(255,255,255,0.10), transparent 70%);
+    opacity: 0; pointer-events: none; z-index: 1;
+    transition: opacity .15s;
+  }
+  .card.hovering::after { opacity: 1; }
+  /* узкая карточка (<150px): только имя */
+  @container (max-width: 150px) {
+    .card .task,
+    .card .notes,
+    .card .meta > span:not(.menu) { display: none; }
+  }
+  /* средняя (<200px): без заметок */
+  @container (max-width: 200px) {
+    .card .notes { display: none; }
+  }
+  /* при наведении показываем скрытый контент узкой карточки */
+  .card.hovering .task,
+  .card.hovering .notes,
+  .card.hovering .meta > span:not(.menu) { display: block; }
+  /* тело карточки */
+  .card-body { display: flex; flex-direction: column; gap: 4px; overflow: visible; }
+  /* Подзадачи свёрнуты: видно первые две, иначе карточка вытягивается в свиток */
+  .card-body .item.extra { display: none; }
+  .card-body.expanded .item.extra { display: block; }
+  .more-toggle {
+    font-size: 11px; line-height: 1.2; color: var(--muted);
+    cursor: pointer; user-select: none; padding: 3px 0 1px; opacity: .9;
+  }
+  .more-toggle:hover { color: var(--fg); opacity: 1; }
+
+  /* ручка изменения размера (как окно Windows) */
+  .resize-handle {
+    position: absolute; right: 2px; bottom: 2px;
+    width: 14px; height: 14px; cursor: nwse-resize;
+    border-right: 2px solid var(--muted);
+    border-bottom: 2px solid var(--muted);
+    border-bottom-right-radius: 3px;
+    opacity: 0.6; z-index: 6;
+  }
+  .card:hover .resize-handle { opacity: 1; }
+
+  /* ручка вращения: появляется при наведении */
+  .rot-handle {
+    display: none; position: absolute; top: -14px; left: 50%;
+    width: 20px; height: 20px; margin-left: -10px;
+    background: var(--accent); border: 2px solid var(--card);
+    border-radius: 50%; cursor: grab;
+    align-items: center; justify-content: center;
+    font-size: 12px; line-height: 1; color: #fff;
+    z-index: 6; user-select: none;
+    box-shadow: 0 1px 4px rgba(0,0,0,0.4);
+  }
+  .card:hover .rot-handle { display: flex; }
+  .rot-handle.dragging { cursor: grabbing; background: #2563eb; }
+  .card:hover { box-shadow: 0 2px 10px rgba(0,0,0,0.5); z-index: 60; }
+  .card.dragging {
+    opacity: 0.9; z-index: 50; cursor: grabbing;
+    transition: none;
+    box-shadow: 0 8px 30px rgba(0,0,0,0.6);
+  }
+  .card .name { font-weight: 600; font-size: 14px; margin-bottom: 2px; word-break: break-word; }
+  /* два индикатора справа от карточки: сверху план, снизу факт */
+  .marks {
+    position: absolute;
+    left: calc(100% + 8px);
+    top: 10px;
+    display: flex; flex-direction: column; gap: 6px;
+    z-index: 6;
+  }
+  .mark {
+    width: 42px; height: 38px;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.35);
+    user-select: none;
+  }
+  .mark.editable { cursor: pointer; }
+  .mark.editable:hover { border-color: rgba(96,165,250,0.65); background: rgba(96,165,250,0.12); }
+  .mark .val { font-size: 14px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
+  .mark .unit { font-size: 8px; color: var(--muted); letter-spacing: .5px; margin-top: 1px; text-transform: uppercase; }
+  .mark.plan .val { color: var(--accent); }
+  .mark.fact .val { color: #34d399; }
+  .mark.zero .val { color: var(--muted); opacity: .75; }
+  .mark input {
+    width: 34px; border: none; background: #11151b; color: #fff;
+    font-size: 13px; text-align: center; border-radius: 4px;
+    outline: 1px solid var(--accent); padding: 2px 0; font-family: inherit;
+  }
+  /* окошко со списком задач (клик по квадрату плана) */
+  .tasks-pop {
+    position: fixed; z-index: 50;
+    min-width: 190px; max-width: 280px;
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 9px; padding: 8px 10px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.55);
+    font-size: 12px;
+  }
+  .tasks-pop .tp-title { font-weight: 700; margin-bottom: 6px; color: var(--text); }
+  .tasks-pop .tp-row { display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; border-top: 1px dashed var(--border); }
+  .tasks-pop .tp-row:first-of-type { border-top: none; }
+  .tasks-pop .tp-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tasks-pop .tp-h { color: var(--accent); font-weight: 700; white-space: nowrap; }
+  .tasks-pop .tp-sum { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); color: var(--muted); }
+  .card .item-hours.zero { color: var(--muted); opacity: .6; }
+
+  /* обратный отсчёт до срока: пилюля под квадратами */
+  .card-cd {
+    position: absolute;
+    left: calc(100% + 8px);
+    top: 98px;
+    padding: 3px 6px;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    font-size: 11px; font-weight: 700;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: .2px;
+    white-space: nowrap;
+    z-index: 6; pointer-events: none;
+  }
+  .card-cd.warn { color: #fbbf24; border-color: rgba(251,191,36,0.5); background: rgba(251,191,36,0.10); }
+  .card-cd.over { color: #f87171; border-color: rgba(248,113,113,0.5); background: rgba(248,113,113,0.10); }
+  .card .task { font-size: 12px; color: var(--text); opacity: .85; margin-bottom: 6px; word-break: break-word; }
+  .card .meta { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
+  .card .notes {
+    font-size: 12px; color: var(--muted); border-top: 1px dashed var(--border);
+    padding-top: 6px; margin-top: 2px; word-break: break-word;
+    white-space: pre-wrap; line-height: 1.4;
+  }
+  .card .notes:empty { display: none; }
+
+  /* карточка из нескольких задач (объединённые по клиенту) */
+  .card .item { display: flex; flex-direction: column; gap: 2px; }
+  .card .item + .item { border-top: 1px dashed var(--border); padding-top: 5px; margin-top: 4px; }
+  .card .item-head { display: flex; align-items: baseline; gap: 6px; }
+  .card .item-head .task { flex: 1; min-width: 0; margin-bottom: 0; }
+  .card .item-hours {
+    flex: none; font-size: 10px; font-weight: 700; color: var(--accent);
+    font-variant-numeric: tabular-nums; opacity: .9;
+  }
+  /* метка «новая»: задача пришла из Битрикс24 и ещё не открыта */
+  .badge-new {
+    flex: none; font-size: 9px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: .4px; color: #0b1220; background: #38bdf8;
+    border-radius: 7px; padding: 1px 6px; cursor: pointer; user-select: none;
+  }
+  .badge-new:hover { background: #7dd3fc; }
+  .badge-new.count { margin-left: 5px; }
+  .card .item .notes { border-top: none; padding-top: 0; margin-top: 1px; }
+  .card .cnt {
+    font-size: 10px; font-weight: 700; color: var(--accent);
+    background: rgba(59,130,246,0.14); border: 1px solid rgba(59,130,246,0.35);
+    border-radius: 6px; padding: 0 5px;
+  }
+  .card .deadline { font-weight: 600; }
+  .card .deadline.overdue { color: var(--danger); }
+  .card .deadline.today { color: #fbbf24; }
+  .card .menu {
+    position: relative; margin-left: auto; cursor: pointer; color: var(--muted);
+    font-size: 16px; padding: 0 4px; user-select: none;
+  }
+  /* мигающие точки «внимание» (как индикатор записи видео) */
+  .att-dot {
+    position: absolute; top: 8px; right: 8px;
+    width: 10px; height: 10px; border-radius: 50%;
+    background: #ef4444;
+    box-shadow: 0 0 6px rgba(239,68,68,0.8);
+    animation: att-blink var(--att-period, 1.2s) ease-in-out infinite;
+    /* волна: у каждой точки своя задержка, ставится из JS по месту карточки */
+    animation-delay: var(--att-delay, 0s);
+    z-index: 7; pointer-events: none;
+  }
+  .att-dot.att-yellow {
+    background: #eab308;
+    box-shadow: 0 0 6px rgba(234,179,8,0.8);
+    right: 22px;
+  }
+  .att-dot.att-green {
+    background: #22c55e;
+    box-shadow: 0 0 6px rgba(34,197,94,0.8);
+    right: 36px;
+  }
+  @keyframes att-blink {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.8); }
+  }
+  .card .menu:hover { color: var(--text); }
+  .card .dropdown {
+    display: none; position: absolute; right: 0; top: 18px; z-index: 20;
+    background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.5); min-width: 130px; padding: 4px;
+  }
+  .card .dropdown.open { display: block; }
+  .card .dropdown div { padding: 6px 10px; font-size: 13px; border-radius: 6px; cursor: pointer; }
+  .card .dropdown div:hover { background: rgba(255,255,255,0.08); }
+  .card .dropdown div.danger { color: var(--danger); }
+  .card .dropdown div.danger:hover { background: rgba(248,113,113,0.15); }
+
+  .modal-overlay {
+    display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.6);
+    z-index: 200; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-overlay.open { display: flex; }
+  .modal {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    max-width: 500px; width: 100%; padding: 20px; max-height: 90vh; overflow-y: auto;
+  }
+  .modal h2 { margin: 0 0 16px; font-size: 18px; }
+  .modal label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
+  .modal input, .modal select, .modal textarea {
+    width: 100%; padding: 8px 10px; border: 1px solid var(--border);
+    border-radius: 8px; font-size: 14px; font-family: inherit;
+    background: var(--input-bg); color: var(--text);
+  }
+  .modal textarea { min-height: 60px; resize: vertical; }
+
+  /* ползунок времени: одна дорожка от 00:00 до 24:00 */
+  .ts { margin-top: 4px; }
+  .ts-top { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
+  .ts-val {
+    font-size: 15px; font-weight: 700; color: var(--accent);
+    font-variant-numeric: tabular-nums; min-width: 52px;
+  }
+  .ts-val.empty { color: var(--muted); font-weight: 500; }
+  .ts-btns { margin-left: auto; display: flex; gap: 4px; }
+  .ts-btns button {
+    background: rgba(255,255,255,0.06); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 2px 6px; font-size: 11px; cursor: pointer; line-height: 1.5;
+    font-family: inherit;
+  }
+  .ts-btns button:hover { background: rgba(59,130,246,0.3); }
+  .ts-btns button.ts-clear { color: var(--danger); padding: 2px 8px; }
+  .ts-range {
+    -webkit-appearance: none; appearance: none;
+    display: block; width: 100%; height: 8px; margin: 0; padding: 0;
+    border: none; border-radius: 4px; background: #334155; cursor: pointer;
+  }
+  .ts-range::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none;
+    width: 16px; height: 16px; border-radius: 50%;
+    background: #fff; border: 3px solid var(--accent);
+    box-shadow: 0 1px 4px rgba(0,0,0,0.6);
+  }
+  .ts-range::-moz-range-thumb {
+    width: 12px; height: 12px; border-radius: 50%;
+    background: #fff; border: 3px solid var(--accent);
+  }
+  .ts-scale {
+    display: flex; justify-content: space-between;
+    font-size: 9px; color: var(--muted); margin-top: 3px;
+    font-variant-numeric: tabular-nums;
+  }
+  .modal .row2 { display: flex; gap: 10px; }
+  .modal .row2 > div { flex: 1; }
+  .modal .row3 { display: flex; gap: 10px; }
+  .modal .row3 > div { flex: 1; }
+  .modal .actions { display: flex; gap: 10px; margin-top: 20px; justify-content: flex-end; }
+  .modal .actions button { padding: 8px 16px; border-radius: 8px; font-size: 14px; cursor: pointer; border: none; }
+  .modal .btn-save { background: var(--accent); color: #fff; }
+  .modal .btn-cancel { background: #334155; color: var(--text); }
+
+  /* список задач внутри карточки — в модалке */
+  .item-row {
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px;
+    margin-bottom: 8px; background: rgba(255,255,255,0.02);
+  }
+  .item-row .ir-top { display: flex; gap: 6px; align-items: center; }
+  .item-row .ir-top input.ir-task { flex: 1; min-width: 0; }
+  .item-row input.ir-hours { width: 76px; flex: none; }
+  .item-row .ir-del {
+    background: none; border: none; color: var(--muted); cursor: pointer;
+    font-size: 15px; flex: none; padding: 2px 4px; font-family: inherit;
+  }
+  .item-row .ir-del:hover { color: var(--danger); }
+  .item-row textarea.ir-notes { margin-top: 6px; min-height: 40px; }
+  .item-add {
+    background: rgba(255,255,255,0.06); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 12px; font-size: 13px; cursor: pointer; font-family: inherit;
+  }
+  .item-add:hover { background: rgba(59,130,246,0.25); }
+  .items-total {
+    font-size: 12px; color: var(--muted); margin-top: 8px; text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .items-total b { color: var(--accent); font-size: 14px; }
+
+  /* список выбора задач для объединения */
+  .merge-row {
+    display: flex; align-items: flex-start; gap: 8px; padding: 7px 0;
+    border-bottom: 1px solid var(--border); font-size: 13px;
+  }
+  .merge-row input[type="checkbox"] {
+    width: auto; padding: 0; flex: none; margin-top: 2px; accent-color: var(--accent);
+  }
+  .merge-row label { margin: 0; flex: 1; min-width: 0; cursor: pointer; color: var(--text); }
+  .merge-row .mr-task { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; word-break: break-word; }
+  .merge-row .mr-hours {
+    color: var(--accent); font-weight: 700; flex: none;
+    font-variant-numeric: tabular-nums;
+  }
+  .merge-main {
+    padding: 7px 0 9px; border-bottom: 1px solid var(--border);
+    font-size: 13px; color: var(--muted);
+  }
+  .merge-main b { color: var(--text); font-weight: 600; }
+
+  .autocomplete { position: relative; }
+  .autocomplete .suggest {
+    display: none; position: absolute; top: 100%; left: 0; right: 0; z-index: 30;
+    background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+    max-height: 180px; overflow-y: auto; box-shadow: 0 4px 14px rgba(0,0,0,0.5);
+  }
+  .autocomplete .suggest.open { display: block; }
+  .autocomplete .suggest div { padding: 7px 10px; font-size: 13px; cursor: pointer; }
+  .autocomplete .suggest div:hover { background: rgba(255,255,255,0.08); }
+  .autocomplete .suggest .new { color: var(--accent); font-style: italic; }
+
+  .toast {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    background: #0b1220; border: 1px solid var(--border); color: #e2e8f0;
+    padding: 10px 18px; border-radius: 8px; font-size: 14px; opacity: 0;
+    pointer-events: none; transition: opacity .2s; z-index: 300;
+  }
+  .toast.show { opacity: 1; }
+  .filebar {
+    display: none; flex-direction: column; align-items: stretch; gap: 2px;
+    background: var(--col-bg, #16213a); border-bottom: 1px solid var(--border);
+    padding: 4px 16px 5px; font-size: 12px; color: var(--muted);
+  }
+  .filebar.show { display: flex; }
+  .filebar .fname { color: var(--text); font-weight: 500; word-break: break-all; }
+
+  /* верхняя строка шапки: горизонтальная стадия — название и её счётчик часов */
+  .bandbar {
+    display: none; align-items: center; gap: 8px;
+    min-height: 22px; padding-left: 12px;
+  }
+  .bandbar.show { display: flex; }
+  .bandbar .bb-dot {
+    width: 9px; height: 9px; border-radius: 50%; flex: none;
+    box-shadow: 0 0 6px currentColor;
+  }
+  .bandbar .bb-name {
+    font-size: 12px; font-weight: 700; letter-spacing: .6px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .bandbar .bb-hours {
+    font-size: 12px; font-weight: 700; padding: 1px 9px 2px;
+    border: 1px solid; border-radius: 10px;
+    font-variant-numeric: tabular-nums; flex: none;
+  }
+
+  /* шапка стадий: липкие названия над своими зонами (внутри полосы "Хранение") */
+  .stage-header {
+    flex: none; height: 20px; margin-left: 12px;
+    position: relative; overflow: hidden;
+  }
+  .stage-header .sh-seg {
+    position: absolute; top: 1px; height: 18px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px; color: var(--text); white-space: nowrap;
+    overflow: hidden; border-left: 1px dashed var(--border);
+  }
+  .stage-header .sh-seg:first-child { border-left: none; }
+  .stage-header .sh-row { display: flex; align-items: center; }
+  .stage-header .sh-dot { width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; flex: none; }
+
+  /* полоса над доской: сюда карточки не попадают, тут висит итог по «выполнено» */
+  .board-topband {
+    position: absolute; top: 0; left: 0; right: 0; height: 34px;
+    pointer-events: none; z-index: 40;
+  }
+  .bt-total {
+    position: absolute; top: 4px; left: 0;
+    transform: translateX(-50%);
+    display: none; align-items: baseline; gap: 3px;
+    padding: 2px 10px 3px;
+    border: 1px solid rgba(59,130,246,0.45);
+    background: rgba(59,130,246,0.12);
+    border-radius: 10px;
+    font-variant-numeric: tabular-nums;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.35);
+    white-space: nowrap;
+  }
+  .bt-total .bt-num { font-size: 16px; font-weight: 700; line-height: 1; }
+  .bt-total .bt-unit { font-size: 10px; font-weight: 600; }
+
+  /* вкладки настроек */
+  .tab-btn {
+    background: transparent; border: 1px solid var(--border); color: var(--muted);
+    border-radius: 8px; padding: 6px 12px; font-size: 13px; cursor: pointer;
+  }
+  .tab-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .sticker {
+    font-size: 18px; cursor: pointer; flex: none; line-height: 1;
+    width: 30px; height: 30px; display: inline-flex; align-items: center;
+    justify-content: center; border-radius: 6px; background: rgba(255,255,255,0.06);
+  }
+  .sticker:hover { background: rgba(255,255,255,0.14); }
+  .row-item { display: flex; align-items: center; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--border); }
+  .row-item .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+  .row-item button {
+    background: none; border: none; color: var(--muted); cursor: pointer;
+    font-size: 14px; flex: none; padding: 0 3px;
+  }
+  .row-item button:hover { color: var(--danger); }
+  .row-item button.act:hover { color: var(--text); }
+</style>
+</head>
+<body>
+<div class="topbar">
+  <button class="btn" onclick="openAdd()">+ Задача</button>
+  <button class="btn ghost" onclick="b24Pull()" title="Подтянуть задачи из Битрикс24 (только чтение)">⇣ Б24</button>
+  <button class="btn ghost" onclick="packBoard()" title="Разложить карточки в стадиях без дыр">📐 Уложить</button>
+  <button class="btn ghost" onclick="openStagesModal()" title="Настройки: стадии, организации, вид">⚙</button>
+  <span id="api-state" style="font-size:11px;color:var(--muted);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+</div>
+
+<div class="filebar" id="filebar">
+  <div class="bandbar" id="bandbar"></div>
+  <div class="stage-header" id="stage-header"></div>
+</div>
+
+<div class="board-wrap">
+  <div class="board" id="board"></div>
+  <div class="board-topband" id="board-topband"></div>
+  <div class="zoom-controls">
+    <button onclick="zoomBy(-0.15)" title="Уменьшить">−</button>
+    <span id="zoom-label">100%</span>
+    <button onclick="zoomBy(0.15)" title="Увеличить">+</button>
+  </div>
+</div>
+
+<!-- Настройки: стадии / организации / менеджеры -->
+<div class="modal-overlay" id="stages-overlay">
+  <div class="modal">
+    <h2>Настройки</h2>
+    <div class="tabs" style="display:flex;gap:6px;margin-bottom:12px;border-bottom:1px solid var(--border);padding-bottom:8px">
+      <button class="tab-btn" data-tab="stages" onclick="switchSettingsTab('stages')">Стадии</button>
+      <button class="tab-btn" data-tab="companies" onclick="switchSettingsTab('companies')">Организации</button>
+      <button class="tab-btn" data-tab="managers" onclick="switchSettingsTab('managers')">Менеджеры</button>
+      <button class="tab-btn" data-tab="view" onclick="switchSettingsTab('view')">Вид</button>
+    </div>
+    <div id="tab-stages">
+      <div id="stages-list"></div>
+      <div class="row2" style="margin-top:10px">
+        <input id="new-stage-name" placeholder="Название новой стадии" autocomplete="off">
+        <button class="btn-save" style="padding:8px 16px;border:none;border-radius:8px;background:var(--accent);color:#fff;cursor:pointer" onclick="addStage()">Добавить</button>
+      </div>
+      <div class="hint" style="font-size:12px;color:var(--muted);margin-top:8px">Цвет стадии — клик по кружку. Зоны делят доску поровну. Значок ▭ — стадия станет полосой над всеми колонками, со своим счётчиком часов.</div>
+    </div>
+    <div id="tab-companies" style="display:none">
+      <div id="companies-list"></div>
+      <div id="sticker-picker" style="display:none;margin-top:8px;padding:8px;border:1px solid var(--border);border-radius:8px">
+        <div style="font-size:12px;color:var(--muted);margin-bottom:6px">Выбери стикер (клик — применить):</div>
+        <div id="sticker-grid" style="display:flex;flex-wrap:wrap;gap:4px"></div>
+      </div>
+      <div class="row2" style="margin-top:10px">
+        <input id="new-company-name" placeholder="Название организации" autocomplete="off">
+        <button class="btn-save" style="padding:8px 16px;border:none;border-radius:8px;background:var(--accent);color:#fff;cursor:pointer" onclick="addCompany()">Добавить</button>
+      </div>
+      <div class="hint" style="font-size:12px;color:var(--muted);margin-top:8px">Стикер — клик по значку организации, затем выбор из списка.</div>
+    </div>
+    <div id="tab-managers" style="display:none">
+      <div id="managers-list"></div>
+      <div class="row2" style="margin-top:10px">
+        <input id="new-manager-name" placeholder="Имя менеджера" autocomplete="off">
+        <button class="btn-save" style="padding:8px 16px;border:none;border-radius:8px;background:var(--accent);color:#fff;cursor:pointer" onclick="addManager()">Добавить</button>
+      </div>
+    </div>
+    <div id="tab-view" style="display:none">
+      <div class="hint" style="font-size:12px;color:var(--muted);margin-bottom:10px">Как ведёт себя доска и где хранятся данные.</div>
+
+      <div class="stats" style="display:flex;gap:16px;flex-wrap:wrap;font-size:13px;margin-bottom:14px">
+        <span>Созвонов сегодня: <b id="stat-call">0</b></span>
+        <span>Просрочено: <b id="stat-overdue">0</b></span>
+        <span class="sel-count" id="sel-count" style="display:none">Выбрано: <b>0</b></span>
+      </div>
+
+      <div class="wave-ctl" style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:12px;margin-bottom:14px">
+        <span class="wc-t">Волна:</span>
+        <label>мигание
+          <input type="range" id="wave-period" min="0.4" max="3" step="0.1" value="1.2">
+          <i id="wave-period-v">1.2 с</i>
+        </label>
+        <label>размах
+          <input type="range" id="wave-wave" min="400" max="4000" step="50" value="1600">
+          <i id="wave-wave-v">1600</i>
+        </label>
+        <label>сдвиг
+          <input type="range" id="wave-step" min="0" max="300" step="10" value="80">
+          <i id="wave-step-v">80</i>
+        </label>
+      </div>
+
+      <div style="margin-bottom:14px">
+        <button class="btn ghost" id="rot-btn" onclick="toggleRotation()" title="Разрешить или запретить вращение карточек">↻ Вращение вкл</button>
+      </div>
+
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <button class="btn ghost" onclick="chooseStorageFile()" title="Выбрать файл для хранения">💾 Файл</button>
+        <button class="btn ghost" onclick="exportJson()" title="Сохранить всё в файл на диск">⤓ Скачать</button>
+        <label class="btn ghost" style="cursor:pointer" title="Загрузить данные из файла">⤒ Загрузить
+          <input type="file" id="import-file" accept=".json,application/json" style="display:none" onchange="importJson(this)">
+        </label>
+      </div>
+      <div class="hint" style="font-size:12px;color:var(--muted);margin-top:8px">
+        Файловые кнопки нужны, только если открываешь страницу без приложения. В обычной работе данные пишутся сами.
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn-cancel" onclick="closeStages()">Готово</button>
+    </div>
+  </div>
+</div>
+
+<!-- Карточка задачи -->
+<div class="modal-overlay" id="modal-overlay">
+  <div class="modal">
+    <h2 id="modal-title">Новая задача</h2>
+    <label>Клиент *</label>
+    <div class="autocomplete" id="ac-company">
+      <input id="f-name" placeholder="Название компании" autocomplete="off">
+      <div class="suggest" id="suggest-company"></div>
+    </div>
+    <label>Что делаем и комментарии</label>
+    <div id="f-items"></div>
+    <button class="item-add" type="button" onclick="addItemRow()">+ Ещё задача</button>
+    <div class="items-total" id="f-items-total"></div>
+    <div class="row2">
+      <div>
+        <label>Стадия</label>
+        <select id="f-stage"></select>
+      </div>
+      <div>
+        <label>Менеджер</label>
+        <div class="autocomplete" id="ac-manager">
+          <input id="f-manager" placeholder="ФИО" autocomplete="off">
+          <div class="suggest" id="suggest-manager"></div>
+        </div>
+      </div>
+    </div>
+    <div class="row3">
+      <div>
+        <label>Крайний срок</label>
+        <input id="f-deadline" type="date">
+      </div>
+      <div>
+        <label>Время</label>
+        <input id="f-deadline-time" type="time">
+      </div>
+    </div>
+    <div class="row3">
+      <div>
+        <label>Следующий созвон</label>
+        <input id="f-call" type="date">
+      </div>
+      <div>
+        <label>Время</label>
+        <input id="f-call-time" type="time">
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn-cancel" onclick="closeModal()">Отмена</button>
+      <button class="btn-save" onclick="saveCard()">Сохранить</button>
+    </div>
+  </div>
+</div>
+
+<!-- Объединение задач одного клиента в одну карточку -->
+<div class="modal-overlay" id="merge-overlay">
+  <div class="modal">
+    <h2 id="merge-title">Объединить задачи</h2>
+    <div id="merge-list"></div>
+    <div class="hint" style="font-size:12px;color:var(--muted);margin-top:10px">
+      Стадия, срок, созвон и место на доске берутся у главной карточки.
+      Ближайший срок и ближайший созвон из отмеченных сохраняются.
+    </div>
+    <div class="actions">
+      <button class="btn-cancel" onclick="closeMerge()">Отмена</button>
+      <button class="btn-save" onclick="doMerge()">Объединить</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+/* ==================== ВОЛНА МИГАНИЯ ТОЧЕК «ВНИМАНИЕ» ====================
+   Здесь только значения по умолчанию. Крутить — ползунками в шапке страницы,
+   блок «Волна»; выбранные значения сохраняются вместе с карточками.      */
+
+var ATT_PERIOD = 1.2;     // длина одного мигания, секунды
+var ATT_WAVE = 1600;      // сколько точек доски приходится на одну полную волну
+var ATT_DOT_STEP = 80;    // сдвиг между красной / жёлтой / зелёной в одной карточке
+
+/* ======================================================================= */
+
+// длительность мигания в CSS берётся отсюда, чтобы не править два места
+document.documentElement.style.setProperty('--att-period', ATT_PERIOD + 's');
+
+var STAGE_COLORS = ['#f59e0b', '#3b82f6', '#8b5cf6', '#10b981', '#ef4444', '#ec4899', '#14b8a6', '#f97316', '#64748b', '#84cc16'];
+
+var STORE = {cards: [], companies: [], managers: [], stages: []};
+var fileHandle = null;
+var usingFile = false;
+var editingId = null;
+var boardW = 5000;
+var boardH = 5000;
+var zoom = 1;
+var panX = 0;
+var panY = 0;
+var bandBadges = [];   // плашки «всего часов» по стадиям в полосе над доской
+var LS_KEY = 'kanban_clients_v1';
+var IDB_NAME = 'kanban-store';
+var IDB_STORE = 'handles';
+
+/* ===== Работа через встроенный сервер (zadolbayka.exe) =====
+   Если страница открыта по http, данные читаются и пишутся в файл через сервер:
+   без разрешений браузера, без localStorage и без кнопок «сохранить». */
+var API_MODE = location.protocol === 'http:' || location.protocol === 'https:';
+var API_REV = 0;
+var API_SAVE_TIMER = null;
+var API_FILE = '';
+var API_TRIED = false;
+var API_OFF = false;
+
+/* ============ СТАДИИ ============ */
+
+function defaultStages() {
+  return [
+    {name: 'позвонить', color: '#f59e0b'},
+    {name: 'в работе', color: '#3b82f6'},
+    {name: 'ожидание', color: '#8b5cf6'},
+    {name: 'выполнено', color: '#10b981'}
+  ];
+}
+function getStages() {
+  if (!STORE.stages || !STORE.stages.length) STORE.stages = defaultStages();
+  // стадия «внимание» по умолчанию живёт полосой над доской (флаг сохраняется в данных);
+  // полоса может быть только одна — остальные флаги снимаем
+  var hasBand = false;
+  STORE.stages.forEach(function(s) {
+    if (s.horiz === undefined && String(s.name || '').trim().toLowerCase() === 'внимание') s.horiz = true;
+    if (s.horiz) {
+      if (hasBand) s.horiz = false;
+      else hasBand = true;
+    }
+  });
+  return STORE.stages;
+}
+// высота полосы горизонтальной стадии (мировые пиксели доски)
+var BAND_H = 220;
+function bandH(stage) {
+  var v = Number(stage && stage.height);
+  if (!v || v < 120) v = BAND_H;
+  return v;
+}
+function stageHoriz(stage) { return !!(stage && stage.horiz); }
+function horizStageOf(stages) {
+  stages = stages || getStages();
+  for (var i = 0; i < stages.length; i++) if (stageHoriz(stages[i])) return stages[i];
+  return null;
+}
+function stageByName(name) {
+  var all = getStages();
+  for (var i = 0; i < all.length; i++) if (all[i].name === name) return all[i];
+  return null;
+}
+function stageHorizByName(name) { return stageHoriz(stageByName(name)); }
+// колонки (все стадии, кроме полосы)
+function columnStages(stages) {
+  stages = stages || getStages();
+  return stages.filter(function(s) { return !stageHoriz(s); });
+}
+function stageWidthOf(stage, count) {
+  var w = Number(stage && stage.width) || 0;
+  if (!w || w < 80) w = boardW / Math.max(1, count);
+  return w;
+}
+function addStage() {
+  var inp = document.getElementById('new-stage-name');
+  var name = inp.value.trim();
+  if (!name) { toast('Введи название'); return; }
+  if (getStages().some(function(s) { return s.name.toLowerCase() === name.toLowerCase(); })) {
+    toast('Такая стадия уже есть'); return;
+  }
+  // новая стадия — в начало (слева), ширина 20% от поля (1000px из 5000)
+  STORE.stages.unshift({name: name, color: STAGE_COLORS[STORE.stages.length % STAGE_COLORS.length], width: 1000});
+  // «внимание» сразу становится полосой над колонками
+  if (String(name).trim().toLowerCase() === 'внимание') {
+    clearBand(STORE.stages);
+    applyBand(STORE.stages[0]);
+  }
+  inp.value = '';
+  persist();
+  renderStagesList();
+  render();
+}
+function removeStage(name) {
+  if (!confirm('Удалить стадию «' + name + '»? Задачи на ней перейдут в первую стадию.')) return;
+  var stages = getStages();
+  var idx = stages.findIndex(function(s) { return s.name === name; });
+  if (idx < 0) return;
+  var removed = stages[idx];
+  var wasBand = stageHoriz(removed);
+  var bandHeight = wasBand ? bandH(removed) : 0;
+  stages.splice(idx, 1);
+  if (!stages.length) stages.push(defaultStages()[0]);
+  var fallback = stages[0].name;
+  if (wasBand) shiftColumns(-bandHeight); // колонки поднимаются на освободившееся место
+  STORE.cards.forEach(function(c) {
+    if (c.stage !== name) return;
+    c.stage = fallback;
+    var p = defaultPos(c);
+    c.x = p.x;
+    c.y = p.y;
+  });
+  persist();
+  renderStagesList();
+  render();
+}
+
+/* ====== ГОРИЗОНТАЛЬНАЯ СТАДИЯ (ПОЛОСА НАД ДОСКОЙ) ====== */
+
+// все карточки колонок едут вниз/вверх вместе со своими зонами
+function shiftColumns(dy) {
+  if (!dy) return;
+  STORE.cards.forEach(function(c) {
+    if (stageHorizByName(c.stage)) return;
+    c.y = Math.max(8, Math.round((Number(c.y) || 0) + dy));
+  });
+}
+// карточки полосы раскладываем в один ряд слева направо
+function packStageIntoBand(name) {
+  var list = STORE.cards.filter(function(c) { return c.stage === name; })
+    .sort(function(a, b) {
+      return (Number(a.x) || 0) - (Number(b.x) || 0) || (Number(a.y) || 0) - (Number(b.y) || 0);
+    });
+  var x = 12;
+  list.forEach(function(c) {
+    c.x = x;
+    c.y = 14;
+    x += Math.max(240, Number(c.w) || 240) + 14;
+  });
+}
+// карточки бывшей полосы — по местам в своей колонке
+function packStageIntoColumn(name) {
+  STORE.cards.forEach(function(c) {
+    if (c.stage !== name) return;
+    var p = defaultPos(c);
+    c.x = p.x;
+    c.y = p.y;
+  });
+}
+// снять полосу со стадии, которая её сейчас держит
+function clearBand(stages) {
+  var cur = horizStageOf(stages);
+  if (!cur) return null;
+  var h = bandH(cur);
+  cur.horiz = false;
+  shiftColumns(-h);            // колонки поднимаются на место полосы
+  packStageIntoColumn(cur.name);
+  return cur;
+}
+// сделать стадию полосой (колонки уезжают вниз вместе с карточками)
+function applyBand(stage) {
+  stage.horiz = true;
+  shiftColumns(bandH(stage));
+  packStageIntoBand(stage.name);
+}
+// включить/выключить полосу у стадии; места карточек пересчитываются
+function setStageHoriz(name, on) {
+  var stages = getStages();
+  var st = null;
+  stages.forEach(function(s) { if (s.name === name) st = s; });
+  if (!st) return;
+  if (!!on === stageHoriz(st)) return;
+  if (horizStageOf(stages)) clearBand(stages);
+  if (on) applyBand(st);
+  persist();
+  renderStagesList();
+  render();
+  toast(on ? '«' + st.name + '» — полосой над доской' : '«' + st.name + '» — обычной колонкой');
+}
+// первая загрузка после обновления: развести карточки, если полоса появилась
+function normalizeLayout() {
+  if (STORE.layout === 2) return;
+  var hz = horizStageOf(getStages());
+  if (hz) {
+    shiftColumns(bandH(hz));
+    packStageIntoBand(hz.name);
+  }
+  STORE.layout = 2;
+  persist();
+}
+// строка с названием полосы и отдельным счётчиком часов
+function updateBandBar(stage) {
+  var bar = document.getElementById('bandbar');
+  if (!bar) return;
+  bar.innerHTML = '';
+  if (!stage) { bar.classList.remove('show'); return; }
+  bar.classList.add('show');
+  var col = stage.color || '#3b82f6';
+  var sum = 0, cnt = 0;
+  (STORE.cards || []).forEach(function(c) {
+    if (c.stage === stage.name) { sum += cardHours(c); cnt++; }
+  });
+  var dot = document.createElement('span');
+  dot.className = 'bb-dot';
+  dot.style.background = col;
+  dot.style.color = col;
+  var nm = document.createElement('span');
+  nm.className = 'bb-name';
+  nm.style.color = col;
+  nm.textContent = stage.name;
+  nm.title = 'Горизонтальная стадия: карточки лежат полосой над всеми колонками';
+  var h = document.createElement('span');
+  h.className = 'bb-hours';
+  h.style.color = col;
+  h.style.borderColor = hexA(col, 0.45);
+  h.style.background = hexA(col, 0.12);
+  h.textContent = sum + ' ч';
+  h.title = 'Часы по стадии «' + stage.name + '»: ' + sum + ' (карточек: ' + cnt + ')';
+  bar.appendChild(dot); bar.appendChild(nm); bar.appendChild(h);
+}
+function openStagesModal() {
+  renderStagesList();
+  document.getElementById('stages-overlay').classList.add('open');
+}
+function closeStages() {
+  document.getElementById('stages-overlay').classList.remove('open');
+}
+function renderStagesList() {
+  var box = document.getElementById('stages-list');
+  box.innerHTML = '';
+  getStages().forEach(function(s, i) {
+    var row = document.createElement('div');
+    row.style.cssText = 'display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid var(--border)';
+    var dot = document.createElement('span');
+    dot.style.cssText = 'width:16px;height:16px;border-radius:50%;background:' + s.color + ';cursor:pointer;flex:none';
+    dot.title = 'Сменить цвет';
+    dot.onclick = function() {
+      var colors = STAGE_COLORS;
+      var cur = colors.indexOf(s.color);
+      s.color = colors[(cur + 1) % colors.length];
+      persist();
+      renderStagesList();
+      render();
+    };
+    var name = document.createElement('input');
+    name.className = 'stage-name-inp';
+    name.value = s.name;
+    name.title = 'Название стадии — можно исправить';
+    name.style.cssText = 'flex:1;min-width:0;background:transparent;border:1px solid transparent;' +
+      'color:var(--text);font-size:13px;padding:3px 6px;border-radius:6px;font-family:inherit';
+    name.addEventListener('focus', function() {
+      name.style.background = 'rgba(255,255,255,0.06)';
+      name.style.borderColor = 'var(--border)';
+    });
+    name.addEventListener('blur', function() {
+      name.style.background = 'transparent';
+      name.style.borderColor = 'transparent';
+      if (name.value.trim() !== s.name) renameStage(s.name, name.value);
+    });
+    name.addEventListener('keydown', function(e) {
+      e.stopPropagation();
+      if (e.key === 'Enter') name.blur();
+      else if (e.key === 'Escape') { name.value = s.name; name.blur(); }
+    });
+    // стрелки перемещения
+    var up = document.createElement('button');
+    up.textContent = '↑';
+    up.title = 'Выше';
+    up.style.cssText = 'background:none;border:none;color:var(--muted);cursor:pointer;font-size:14px;flex:none;padding:0 3px';
+    up.disabled = (i === 0);
+    up.style.opacity = up.disabled ? '0.3' : '1';
+    up.onclick = function() {
+      if (i === 0) return;
+      var stages = getStages();
+      var tmp = stages[i - 1];
+      stages[i - 1] = stages[i];
+      stages[i] = tmp;
+      persist();
+      renderStagesList();
+      render();
+    };
+    var down = document.createElement('button');
+    down.textContent = '↓';
+    down.title = 'Ниже';
+    down.style.cssText = 'background:none;border:none;color:var(--muted);cursor:pointer;font-size:14px;flex:none;padding:0 3px';
+    down.disabled = (i === getStages().length - 1);
+    down.style.opacity = down.disabled ? '0.3' : '1';
+    down.onclick = function() {
+      var stages = getStages();
+      if (i >= stages.length - 1) return;
+      var tmp = stages[i + 1];
+      stages[i + 1] = stages[i];
+      stages[i] = tmp;
+      persist();
+      renderStagesList();
+      render();
+    };
+    var del = document.createElement('button');
+    del.textContent = '✕';
+    del.title = 'Удалить';
+    del.style.cssText = 'background:none;border:none;color:var(--muted);cursor:pointer;font-size:14px;flex:none';
+    del.onclick = function() { removeStage(s.name); };
+    // полоса над доской: горизонтальная стадия со своим счётчиком часов
+    var bnd = document.createElement('button');
+    bnd.textContent = '▭';
+    bnd.title = stageHoriz(s) ? 'Убрать из полосы — станет колонкой' : 'Показать полосой над всеми колонками';
+    bnd.style.cssText = 'background:none;border:none;cursor:pointer;font-size:15px;flex:none;padding:0 3px;color:' +
+      (stageHoriz(s) ? 'var(--accent)' : 'var(--muted)') + ';opacity:' + (stageHoriz(s) ? '1' : '0.55');
+    bnd.onclick = function() { setStageHoriz(s.name, !stageHoriz(s)); };
+    row.appendChild(dot); row.appendChild(name); row.appendChild(up); row.appendChild(down);
+    row.appendChild(bnd); row.appendChild(del);
+    box.appendChild(row);
+  });
+}
+
+/* ============ НАСТРОЙКИ: ВКЛАДКИ ============ */
+
+function switchSettingsTab(tab) {
+  document.querySelectorAll('.tab-btn').forEach(function(b) {
+    b.classList.toggle('active', b.dataset.tab === tab);
+  });
+  ['stages','companies','managers','view'].forEach(function(t) {
+    var el = document.getElementById('tab-' + t);
+    if (el) el.style.display = (t === tab) ? 'block' : 'none';
+  });
+  if (tab === 'stages') renderStagesList();
+  if (tab === 'companies') renderCompaniesList();
+  if (tab === 'managers') renderManagersList();
+  if (tab === 'view') {
+    waveShowValues();
+    applyRotBtn();
+  }
+}
+function openStagesModal() {
+  switchSettingsTab('stages');
+  document.getElementById('stages-overlay').classList.add('open');
+}
+
+/* ============ ОРГАНИЗАЦИИ (со стикерами) ============ */
+
+var STICKERS = ['🏢','🚬','🛢️','🏪','🏭','🛒','💧','⛽','📦','🍺','🥛','🧴','🚗','🛠️','💊','🍫','☕','🧀','🥩','🍞'];
+
+// компании хранятся как [{name, sticker}]; старые строки конвертируем
+function normCompanies() {
+  if (!Array.isArray(STORE.companies)) STORE.companies = [];
+  STORE.companies = STORE.companies.map(function(c) {
+    if (typeof c === 'string') return {name: c, sticker: ''};
+    return {name: String(c.name || ''), sticker: c.sticker || ''};
+  }).filter(function(c) { return c.name; });
+}
+function getCompany(name) {
+  normCompanies();
+  for (var i = 0; i < STORE.companies.length; i++) {
+    if (STORE.companies[i].name.toLowerCase() === String(name).toLowerCase()) return STORE.companies[i];
+  }
+  return null;
+}
+function companySticker(name) {
+  var c = getCompany(name);
+  return c && c.sticker ? c.sticker : '';
+}
+function addCompany() {
+  var inp = document.getElementById('new-company-name');
+  var name = inp.value.trim();
+  if (!name) { toast('Введи название'); return; }
+  if (getCompany(name)) { toast('Такая организация уже есть'); return; }
+  STORE.companies.push({name: name, sticker: ''});
+  inp.value = '';
+  persist();
+  renderCompaniesList();
+  render();
+}
+function removeCompany(name) {
+  if (!confirm('Удалить организацию «' + name + '» из списка?')) return;
+  STORE.companies = STORE.companies.filter(function(c) { return c.name !== name; });
+  persist();
+  renderCompaniesList();
+}
+function renameCompany(oldName, newName) {
+  newName = String(newName || '').trim();
+  if (!newName) { toast('Пустое имя'); return; }
+  var c = getCompany(oldName);
+  if (c) c.name = newName;
+  STORE.cards.forEach(function(card) { if (card.name === oldName) card.name = newName; });
+  persist();
+  renderCompaniesList();
+  render();
+}
+
+// переименование стадии: меняем и у стадии, и у всех её карточек
+function renameStage(oldName, newName) {
+  newName = String(newName || '').trim();
+  if (!newName || newName === oldName) { renderStagesList(); return; }
+  var stages = getStages();
+  if (stages.some(function(s) { return s.name === newName; })) {
+    toast('Стадия с таким названием уже есть');
+    renderStagesList();
+    return;
+  }
+  stages.forEach(function(s) { if (s.name === oldName) s.name = newName; });
+  STORE.cards.forEach(function(c) { if (c.stage === oldName) c.stage = newName; });
+  persist();
+  renderStagesList();
+  render();
+  toast('Стадия переименована: ' + newName);
+}
+function cycleCompanySticker(name) {
+  openStickerPicker(name);
+}
+
+var pickerCompany = null;
+function openStickerPicker(name) {
+  pickerCompany = name;
+  var grid = document.getElementById('sticker-grid');
+  grid.innerHTML = '';
+  STICKERS.forEach(function(s) {
+    var b = document.createElement('button');
+    b.textContent = s;
+    b.style.cssText = 'font-size:20px;width:38px;height:38px;background:rgba(255,255,255,0.06);border:1px solid var(--border);border-radius:8px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center';
+    b.onclick = function() {
+      var c = getCompany(name);
+      if (c) { c.sticker = s; persist(); renderCompaniesList(); render(); }
+      closeStickerPicker();
+    };
+    grid.appendChild(b);
+  });
+  document.getElementById('sticker-picker').style.display = 'block';
+}
+function closeStickerPicker() {
+  document.getElementById('sticker-picker').style.display = 'none';
+  pickerCompany = null;
+}
+function renderCompaniesList() {
+  var box = document.getElementById('companies-list');
+  box.innerHTML = '';
+  normCompanies();
+  STORE.companies.forEach(function(c) {
+    var row = document.createElement('div');
+    row.className = 'row-item';
+    var st = document.createElement('span');
+    st.className = 'sticker';
+    st.textContent = c.sticker || '➕';
+    st.title = 'Выбрать стикер';
+    st.onclick = function() { openStickerPicker(c.name); };
+    var nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = c.name;
+    nm.title = 'Переименовать';
+    nm.onclick = function() {
+      var v = prompt('Новое название:', c.name);
+      if (v && v.trim() && v.trim() !== c.name) renameCompany(c.name, v.trim());
+    };
+    var del = document.createElement('button');
+    del.textContent = '✕';
+    del.title = 'Удалить из списка';
+    del.onclick = function() { removeCompany(c.name); };
+    row.appendChild(st); row.appendChild(nm); row.appendChild(del);
+    box.appendChild(row);
+  });
+}
+
+/* ============ МЕНЕДЖЕРЫ ============ */
+
+function addManager() {
+  var inp = document.getElementById('new-manager-name');
+  var name = inp.value.trim();
+  if (!name) { toast('Введи имя'); return; }
+  if (STORE.managers.indexOf(name) >= 0) { toast('Такой менеджер уже есть'); return; }
+  STORE.managers.push(name);
+  inp.value = '';
+  persist();
+  renderManagersList();
+}
+function removeManager(name) {
+  if (!confirm('Удалить менеджера «' + name + '» из списка?')) return;
+  STORE.managers = STORE.managers.filter(function(m) { return m !== name; });
+  persist();
+  renderManagersList();
+}
+function renameManager(oldName, newName) {
+  newName = String(newName || '').trim();
+  if (!newName) { toast('Пустое имя'); return; }
+  var idx = STORE.managers.indexOf(oldName);
+  if (idx >= 0) STORE.managers[idx] = newName;
+  STORE.cards.forEach(function(card) { if (card.manager === oldName) card.manager = newName; });
+  persist();
+  renderManagersList();
+  render();
+}
+function renderManagersList() {
+  var box = document.getElementById('managers-list');
+  box.innerHTML = '';
+  STORE.managers.forEach(function(m) {
+    var row = document.createElement('div');
+    row.className = 'row-item';
+    var nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = m;
+    nm.title = 'Переименовать';
+    nm.onclick = function() {
+      var v = prompt('Новое имя:', m);
+      if (v && v.trim() && v.trim() !== m) renameManager(m, v.trim());
+    };
+    var del = document.createElement('button');
+    del.textContent = '✕';
+    del.title = 'Удалить';
+    del.onclick = function() { removeManager(m); };
+    row.appendChild(nm); row.appendChild(del);
+    box.appendChild(row);
+  });
+}
+
+/* ============ ЗАДАЧИ ВНУТРИ КАРТОЧКИ ============ */
+
+// карточка клиента теперь содержит список задач:
+// items = [{id, task: 'что делаем', notes: 'комментарий', hours: 2}, ...]
+// одна карточка = один клиент, задач может быть сколько угодно (объединение)
+var itemSeq = 0;
+function newItemId() {
+  itemSeq++;
+  return 'it' + Date.now().toString(36) + '_' + itemSeq;
+}
+function cardHours(c) {
+  if (!c || !Array.isArray(c.items)) return 0;
+  return c.items.reduce(function(s, it) { return s + (Number(it.hours) || 0); }, 0);
+}
+
+// Есть ли в карточке настоящие задачи (с названием или часами).
+// Пустая карточка хранит одну служебную строку — её задачей не считаем.
+function hasRealTasks(c) {
+  var items = Array.isArray(c && c.items) ? c.items : [];
+  return items.some(function(it) {
+    return String(it.task || '').trim() !== '' || Number(it.hours) > 0;
+  });
+}
+
+// План карточки: если задач нет — своё число (быстрая задача), иначе сумма часов задач.
+function cardPlan(c) {
+  if (!c) return 0;
+  if (!hasRealTasks(c)) return Number(c.plan) || 0;
+  return cardHours(c);
+}
+
+// часы — не больше 999 и с шагом полчаса
+function clampHours(v) {
+  var n = Number(String(v == null ? '' : v).replace(',', '.'));
+  if (!isFinite(n) || n < 0) return 0;
+  return Math.round(Math.min(999, n) * 2) / 2;
+}
+
+// правка часов задачи прямо на карточке: клик по «N ч» → поле ввода
+function editHoursInline(chip, item) {
+  if (chip.querySelector('input')) return;
+  chip.textContent = '';
+  var inp = document.createElement('input');
+  inp.type = 'number';
+  inp.min = '0'; inp.max = '999'; inp.step = '0.5';
+  inp.value = Number(item.hours) || 0;
+  inp.style.width = '38px';
+  chip.appendChild(inp);
+  inp.focus(); inp.select();
+  var done = false;
+  function finish(save) {
+    if (done) return;
+    done = true;
+    if (save && inp.value !== '') item.hours = clampHours(inp.value);
+    persist();
+    render();
+  }
+  inp.addEventListener('pointerdown', function(e) { e.stopPropagation(); });
+  inp.addEventListener('keydown', function(e) {
+    e.stopPropagation();
+    if (e.key === 'Enter') finish(true);
+    else if (e.key === 'Escape') finish(false);
+  });
+  inp.addEventListener('blur', function() { finish(true); });
+}
+
+// правка плана карточки без задач
+function editPlanInline(host, c) {
+  if (host.querySelector('input')) return;
+  var valEl = host.querySelector('.val');
+  var inp = document.createElement('input');
+  inp.type = 'number';
+  inp.min = '0'; inp.max = '999'; inp.step = '0.5';
+  inp.value = Number(c.plan) || 0;
+  if (valEl) valEl.style.display = 'none';
+  host.appendChild(inp);
+  inp.focus(); inp.select();
+  var done = false;
+  function finish(save) {
+    if (done) return;
+    done = true;
+    if (save && inp.value !== '') c.plan = clampHours(inp.value);
+    persist();
+    render();
+  }
+  inp.addEventListener('pointerdown', function(e) { e.stopPropagation(); });
+  inp.addEventListener('keydown', function(e) {
+    e.stopPropagation();
+    if (e.key === 'Enter') finish(true);
+    else if (e.key === 'Escape') finish(false);
+  });
+  inp.addEventListener('blur', function() { finish(true); });
+}
+
+// окошко со списком задач: открывается кликом по квадрату плана
+function closeTasksPop() {
+  var p = document.getElementById('tasks-pop');
+  if (p) p.remove();
+  document.removeEventListener('pointerdown', closeTasksPopOnce, true);
+}
+function closeTasksPopOnce(e) {
+  var p = document.getElementById('tasks-pop');
+  if (p && !p.contains(e.target)) closeTasksPop();
+}
+// какие карточки развёрнуты (по id) — чтобы не схлопывались при перерисовке
+var expandedCards = {};
+
+function openTasksPop(anchor, c) {
+  closeTasksPop();
+  var pop = document.createElement('div');
+  pop.id = 'tasks-pop';
+  var title = document.createElement('div');
+  title.className = 'tp-title';
+  title.textContent = c.name || 'Карточка';
+  pop.appendChild(title);
+  (c.items || []).forEach(function(it) {
+    var row = document.createElement('div');
+    row.className = 'tp-row';
+    var n = document.createElement('span');
+    n.className = 'tp-name';
+    n.textContent = it.task || '(без названия)';
+    var h = document.createElement('span');
+    h.className = 'tp-h';
+    h.textContent = (Number(it.hours) || 0) + ' ч';
+    row.appendChild(n);
+    row.appendChild(h);
+    pop.appendChild(row);
+  });
+  var sum = document.createElement('div');
+  sum.className = 'tp-sum';
+  sum.textContent = 'План: ' + cardPlan(c) + ' ч · факт: ' + factHours(c) + ' ч';
+  pop.appendChild(sum);
+  document.body.appendChild(pop);
+  var r = anchor.getBoundingClientRect();
+  var pw = pop.offsetWidth || 200;
+  var left = r.right + 8;
+  if (left + pw > window.innerWidth - 8) left = Math.max(8, r.left - pw - 8);
+  pop.style.left = left + 'px';
+  pop.style.top = Math.max(8, r.top) + 'px';
+  setTimeout(function() {
+    document.addEventListener('pointerdown', closeTasksPopOnce, true);
+  }, 0);
+}
+// ===== укладка карточек и режим вращения (перенесено от Арсения) =====
+
+function rotEnabled() { return STORE.rotOn !== false; }
+
+function applyRotBtn() {
+  var b = document.getElementById('rot-btn');
+  if (b) b.textContent = rotEnabled() ? '↻ Вращение вкл' : '↻ Вращение выкл';
+}
+
+function toggleRotation() {
+  STORE.rotOn = !rotEnabled();
+  if (!rotEnabled()) STORE.cards.forEach(function(c) { c.rot = 0; });
+  persist();
+  render();
+  applyRotBtn();
+  toast(rotEnabled() ? 'Вращение включено' : 'Вращение выключено, карточки выровнены');
+}
+
+// раскладывает карточки в стадиях ровными рядами, оставляя место под квадраты плана и факта
+function packBoard() {
+  var stages = getStages();
+  var hz = horizStageOf(stages);
+  var verts = columnStages(stages);
+  var n = Math.max(1, verts.length);
+  var PAD = 14, GAP = 10, MARK = 50;   // MARK — место под два квадрата справа
+
+  function sizeOf(c) {
+    var el = document.querySelector('#board .card[data-id="' + c.id + '"]');
+    return { w: Number(c.w) || 240, h: el ? el.offsetHeight : 90 };
+  }
+
+  // полоса «ВНИМАНИЕ»: слева направо, при переполнении — новый ряд
+  if (hz) {
+    var limit = 2400, bx = PAD, by = 8, rowH = 0;
+    STORE.cards.filter(function(c) { return c.stage === hz.name; })
+      .sort(function(a, b) { return (a.x || 0) - (b.x || 0); })
+      .forEach(function(c) {
+        var s = sizeOf(c);
+        if (bx + s.w + MARK > limit) { bx = PAD; by += rowH + GAP; rowH = 0; }
+        c.x = Math.round(bx);
+        c.y = Math.round(by);
+        bx += s.w + MARK + GAP;
+        rowH = Math.max(rowH, s.h);
+      });
+  }
+
+  // колонки: слева направо, следующий ряд — под самой высокой карточкой ряда
+  var startY = (hz ? bandH(hz) : 0) + 20;
+  var leftX = 12;
+  verts.forEach(function(st) {
+    var colW = stageWidthOf(st, n);
+    var bx = leftX + PAD, by = startY, rowH = 0;
+    STORE.cards.filter(function(c) { return c.stage === st.name; })
+      .sort(function(a, b) { return (a.y || 0) - (b.y || 0) || (a.x || 0) - (b.x || 0); })
+      .forEach(function(c) {
+        var s = sizeOf(c);
+        if (bx + s.w + MARK > leftX + colW - PAD && bx > leftX + PAD) {
+          bx = leftX + PAD;
+          by += rowH + GAP;
+          rowH = 0;
+        }
+        c.x = Math.round(bx);
+        c.y = Math.round(by);
+        bx += s.w + MARK + GAP;
+        rowH = Math.max(rowH, s.h);
+      });
+    leftX += colW;
+  });
+
+  persist();
+  render();
+  toast('Разложено');
+}
+
+// фактически отработанные часы: складываются из записей «Задолбайки» (items[].fact)
+function factHours(c) {
+  if (!c || !Array.isArray(c.items)) return 0;
+  return c.items.reduce(function(s, it) { return s + (Number(it.fact) || 0); }, 0);
+}
+// подробности приходов по задаче для подсказки
+function factLog(it) {
+  if (!it || !Array.isArray(it.log) || !it.log.length) return '';
+  return it.log.map(function(r) {
+    return (r.date || '') + ' — ' + (r.hours || 0) + ' ч' + (r.note ? ': ' + r.note : '');
+  }).join('\n');
+}
+// старые карточки {task, notes, hours} → один пункт items
+function normCards() {
+  if (!Array.isArray(STORE.cards)) STORE.cards = [];
+  STORE.cards.forEach(function(c) {
+    if (!Array.isArray(c.items)) c.items = [];
+    if (!c.items.length && (c.task || c.notes || c.hours)) {
+      c.items = [{id: newItemId(), task: c.task || '', notes: c.notes || '', hours: Number(c.hours) || 0}];
+    }
+    if (!c.items.length) c.items = [{id: newItemId(), task: '', notes: '', hours: 0}];
+    c.items.forEach(function(it) {
+      if (!it.id) it.id = newItemId();
+      it.task = String(it.task || '');
+      it.notes = String(it.notes || '');
+      it.hours = Number(it.hours) || 0;
+    });
+    delete c.task; delete c.notes; delete c.hours;
+  });
+}
+// короткая подпись задач карточки для списков
+function itemsSummary(c) {
+  var parts = (c.items || []).map(function(it) { return it.task; }).filter(function(t) { return !!t; });
+  return parts.length ? parts.join(' · ') : 'без описания';
+}
+// «1 задача / 3 задачи / 5 задач»
+function pluralTasks(n) {
+  var n10 = n % 10, n100 = n % 100;
+  if (n10 === 1 && n100 !== 11) return n + ' задача';
+  if (n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14)) return n + ' задачи';
+  return n + ' задач';
+}
+
+// --- строки задач в модалке ---
+function itemRowEl(it) {
+  var row = document.createElement('div');
+  row.className = 'item-row';
+  // id задачи сохраняем: по нему внешние записи (факт часов) привязаны к пункту
+  row.dataset.id = it.id || '';
+  // факт и журнал приходов не теряем при правке карточки
+  row._fact = Number(it.fact) || 0;
+  row._log = Array.isArray(it.log) ? it.log : [];
+  var top = document.createElement('div');
+  top.className = 'ir-top';
+  var task = document.createElement('input');
+  task.className = 'ir-task';
+  task.placeholder = 'Что делаем';
+  task.value = it.task || '';
+  var hours = document.createElement('input');
+  hours.className = 'ir-hours';
+  hours.type = 'number'; hours.min = '0'; hours.max = '299'; hours.placeholder = 'часы';
+  hours.title = 'Часы на эту задачу';
+  hours.value = it.hours ? it.hours : '';
+  var del = document.createElement('button');
+  del.type = 'button';
+  del.className = 'ir-del';
+  del.textContent = '✕';
+  del.title = 'Убрать эту задачу';
+  del.onclick = function() {
+    if (document.querySelectorAll('#f-items .item-row').length <= 1) { toast('Нужна хотя бы одна задача'); return; }
+    row.remove();
+    updateItemsTotal();
+  };
+  top.appendChild(task); top.appendChild(hours); top.appendChild(del);
+  var notes = document.createElement('textarea');
+  notes.className = 'ir-notes';
+  notes.placeholder = 'Комментарий к этой задаче';
+  notes.value = it.notes || '';
+  row.appendChild(top); row.appendChild(notes);
+  task.addEventListener('input', updateItemsTotal);
+  hours.addEventListener('input', updateItemsTotal);
+  return row;
+}
+function renderItemRows(items) {
+  var box = document.getElementById('f-items');
+  box.innerHTML = '';
+  var list = (Array.isArray(items) && items.length) ? items : [{task: '', notes: '', hours: 0}];
+  list.forEach(function(it) { box.appendChild(itemRowEl(it)); });
+  updateItemsTotal();
+}
+function addItemRow() {
+  var box = document.getElementById('f-items');
+  box.appendChild(itemRowEl({task: '', notes: '', hours: 0}));
+  updateItemsTotal();
+  var rows = box.querySelectorAll('.item-row');
+  var last = rows[rows.length - 1];
+  if (last) last.querySelector('.ir-task').focus();
+}
+function collectItemRows() {
+  var out = [];
+  document.querySelectorAll('#f-items .item-row').forEach(function(row) {
+    var task = row.querySelector('.ir-task').value.trim();
+    var notes = row.querySelector('.ir-notes').value.trim();
+    var h = parseInt(row.querySelector('.ir-hours').value, 10);
+    h = isNaN(h) ? 0 : Math.min(299, Math.max(0, h));
+    if (!task && !notes && !h) return;
+    var keepId = row.dataset.id ? Number(row.dataset.id) : 0;
+    var o = {id: keepId || newItemId(), task: task, notes: notes, hours: h};
+    if (row._fact) o.fact = row._fact;
+    if (row._log && row._log.length) o.log = row._log;
+    out.push(o);
+  });
+  if (!out.length) out.push({id: newItemId(), task: '', notes: '', hours: 0});
+  return out;
+}
+function updateItemsTotal() {
+  var el = document.getElementById('f-items-total');
+  if (!el) return;
+  var sum = 0, n = 0;
+  document.querySelectorAll('#f-items .item-row').forEach(function(row) {
+    n++;
+    var h = parseInt(row.querySelector('.ir-hours').value, 10);
+    if (!isNaN(h)) sum += h;
+  });
+  el.textContent = '';
+  el.appendChild(document.createTextNode('Задач: ' + n + ' · итого часов: '));
+  var b = document.createElement('b');
+  b.textContent = sum;
+  el.appendChild(b);
+  el.appendChild(document.createTextNode(' ч'));
+}
+
+/* ============ ОБЪЕДИНЕНИЕ И РАЗЪЕДИНЕНИЕ ============ */
+
+var mergeBaseId = null;
+
+// самый ранний из списка строк дат (пустые пропускаем); deadlineTs — из блока утилит
+function earliestDT(values) {
+  var best = '', bestTs = null;
+  values.forEach(function(v) {
+    var ts = deadlineTs(v);
+    if (ts === null) return;
+    if (bestTs === null || ts < bestTs) { bestTs = ts; best = v; }
+  });
+  return best;
+}
+
+function openMerge(id) {
+  var base = STORE.cards.find(function(c) { return c.id === id; });
+  if (!base) return;
+  var key = String(base.name || '').trim().toLowerCase();
+  var others = STORE.cards.filter(function(c) {
+    return c.id !== id && String(c.name || '').trim().toLowerCase() === key;
+  });
+  if (!others.length) { toast('У «' + base.name + '» других задач нет'); return; }
+  mergeBaseId = id;
+  document.getElementById('merge-title').textContent = 'Объединить: ' + base.name;
+  var box = document.getElementById('merge-list');
+  box.innerHTML = '';
+
+  var main = document.createElement('div');
+  main.className = 'merge-main';
+  main.appendChild(document.createTextNode('Главная карточка: '));
+  var b = document.createElement('b');
+  b.textContent = base.name;
+  main.appendChild(b);
+  main.appendChild(document.createTextNode(' — ' + pluralTasks((base.items || []).length) + ', ' + cardHours(base) + ' ч'));
+  box.appendChild(main);
+
+  var head = document.createElement('div');
+  head.style.cssText = 'font-size:12px;color:var(--muted);margin:8px 0 2px';
+  head.textContent = 'Перенести в неё (сними галочку, если не надо):';
+  box.appendChild(head);
+
+  others.sort(function(a, b2) { return (a.y || 0) - (b2.y || 0) || (a.x || 0) - (b2.x || 0); });
+  others.forEach(function(c) {
+    var row = document.createElement('div');
+    row.className = 'merge-row';
+    var cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = true;
+    cb.className = 'mr-cb';
+    cb.value = c.id;
+    cb.id = 'mr-' + c.id;
+    var lab = document.createElement('label');
+    lab.htmlFor = cb.id;
+    lab.appendChild(document.createTextNode(stageNameOf(c.stage) + (c.manager ? ' · ' + c.manager : '') + (c.deadline ? ' · до ' + c.deadline : '')));
+    var t = document.createElement('span');
+    t.className = 'mr-task';
+    t.textContent = itemsSummary(c) + ((c.items || []).length > 1 ? ' (задач: ' + c.items.length + ')' : '');
+    lab.appendChild(t);
+    var h = document.createElement('span');
+    h.className = 'mr-hours';
+    h.textContent = cardHours(c) ? cardHours(c) + ' ч' : '';
+    row.appendChild(cb); row.appendChild(lab); row.appendChild(h);
+    box.appendChild(row);
+  });
+  document.getElementById('merge-overlay').classList.add('open');
+}
+function stageNameOf(name) {
+  return name || 'без стадии';
+}
+function closeMerge() {
+  document.getElementById('merge-overlay').classList.remove('open');
+  mergeBaseId = null;
+}
+function doMerge() {
+  var base = STORE.cards.find(function(c) { return c.id === mergeBaseId; });
+  if (!base) { closeMerge(); return; }
+  var ids = [];
+  document.querySelectorAll('#merge-list input.mr-cb:checked').forEach(function(cb) {
+    ids.push(String(cb.value));
+  });
+  if (!ids.length) { toast('Ни одна задача не отмечена'); return; }
+  var picked = STORE.cards.filter(function(c) { return ids.indexOf(String(c.id)) >= 0; });
+  if (!picked.length) { toast('Ничего не выбрано'); return; }
+
+  // порядок: главная, затем отмеченные сверху вниз по доске
+  picked.sort(function(a, b) { return (a.y || 0) - (b.y || 0) || (a.x || 0) - (b.x || 0); });
+  var allItems = (base.items || []).slice();
+  picked.forEach(function(c) {
+    allItems = allItems.concat(c.items || []);
+  });
+  base.items = allItems;
+
+  // сроки и созвоны: берём самые ранние из всех объединённых
+  var dlList = [base.deadline].concat(picked.map(function(c) { return c.deadline; }));
+  var clList = [base.call].concat(picked.map(function(c) { return c.call; }));
+  base.deadline = earliestDT(dlList);
+  base.call = earliestDT(clList);
+  if (!base.manager) {
+    for (var i = 0; i < picked.length; i++) {
+      if (picked[i].manager) { base.manager = picked[i].manager; break; }
+    }
+  }
+
+  var removeIds = {};
+  picked.forEach(function(c) { removeIds[c.id] = 1; });
+  STORE.cards = STORE.cards.filter(function(c) { return !removeIds[c.id]; });
+
+  persist();
+  closeMerge();
+  render();
+  initAutocompleteAll();
+  toast('Объединено: ' + pluralTasks(base.items.length) + ', часов ' + cardHours(base));
+}
+
+// обратное действие: каждая задача — отдельная карточка рядом с исходной
+function splitCard(id) {
+  var c = STORE.cards.find(function(x) { return x.id === id; });
+  if (!c || !Array.isArray(c.items) || c.items.length < 2) return;
+  if (!confirm('Разъединить ' + c.items.length + ' задач на отдельные карточки?')) return;
+  var extra = c.items.slice(1);
+  c.items = [c.items[0]];
+  extra.forEach(function(it, i) {
+    STORE.cards.push({
+      id: Date.now() + i + Math.floor(Math.random() * 1000),
+      name: c.name,
+      items: [it],
+      stage: c.stage,
+      deadline: '',
+      call: '',
+      manager: c.manager,
+      att: c.att ? JSON.parse(JSON.stringify(c.att)) : undefined,
+      x: (Number(c.x) || 0),
+      y: (Number(c.y) || 0) + 110 * (i + 1),
+      w: c.w, h: c.h
+    });
+  });
+  persist();
+  render();
+  toast('Разъединено: ' + (extra.length + 1) + ' карточек');
+}
+
+/* ============ ХРАНЕНИЕ ============ */
+
+function idbOpen() {
+  return new Promise(function(resolve, reject) {
+    if (!window.indexedDB) { reject(new Error('no idb')); return; }
+    var req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = function() {
+      if (!req.result.objectStoreNames.contains(IDB_STORE)) req.result.createObjectStore(IDB_STORE);
+    };
+    req.onsuccess = function() { resolve(req.result); };
+    req.onerror = function() { reject(req.error); };
+  });
+}
+function idbGet(key) {
+  return idbOpen().then(function(db) {
+    return new Promise(function(resolve, reject) {
+      var tx = db.transaction(IDB_STORE, 'readonly');
+      var r = tx.objectStore(IDB_STORE).get(key);
+      r.onsuccess = function() { resolve(r.result); };
+      r.onerror = function() { reject(r.error); };
+    });
+  }).catch(function() { return null; });
+}
+function idbSet(key, val) {
+  return idbOpen().then(function(db) {
+    return new Promise(function(resolve, reject) {
+      var tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(val, key);
+      tx.oncomplete = function() { resolve(); };
+      tx.onerror = function() { reject(tx.error); };
+    });
+  }).catch(function() {});
+}
+
+function fileSupported() {
+  return typeof window.showSaveFilePicker === 'function' || typeof window.showOpenFilePicker === 'function';
+}
+
+/* ===== Обмен через обычный файл: работает и на file://, и в любом браузере ===== */
+function exportJson() {
+  try {
+    var text = JSON.stringify(STORE, null, 1);
+    var blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+    var a = document.createElement('a');
+    var d = new Date();
+    var name = 'канбан-клиенты-' + d.getFullYear() + '-' +
+      String(d.getMonth() + 1).padStart(2, '0') + '-' +
+      String(d.getDate()).padStart(2, '0') + '.json';
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function() { URL.revokeObjectURL(a.href); }, 3000);
+    toast('Сохранено: ' + name);
+  } catch (e) {
+    toast('Не удалось сохранить: ' + e.message);
+  }
+}
+
+function importJson(input) {
+  var f = input.files && input.files[0];
+  if (!f) return;
+  var r = new FileReader();
+  r.onload = function() {
+    try {
+      var data = JSON.parse(r.result);
+      if (!data || !Array.isArray(data.cards)) { toast('Это не файл канбана'); return; }
+      STORE = data;
+      if (!STORE.stages || !STORE.stages.length) STORE.stages = defaultStages();
+      normCompanies();
+      normCards();
+      normalizeLayout();
+      if (!Array.isArray(STORE.managers)) STORE.managers = [];
+      saveToLocalStorage();
+      persist();
+      initAutocompleteAll();
+      initTimeSliders();
+      fillStageSelect();
+      renderCompaniesList();
+      render();
+      toast('Загружено карточек: ' + STORE.cards.length);
+    } catch (e) {
+      toast('Не разобрал JSON: ' + e.message);
+    } finally {
+      input.value = '';
+    }
+  };
+  r.readAsText(f, 'utf-8');
+}
+
+async function chooseStorageFile() {
+  if (!fileSupported()) {
+    toast('Этот браузер не умеет писать в файл. Используй Chrome, Edge или Яндекс.Браузер.');
+    return;
+  }
+  try {
+    var handle;
+    if (window.showSaveFilePicker) {
+      handle = await window.showSaveFilePicker({
+        suggestedName: 'канбан-клиенты.json',
+        types: [{description: 'JSON', accept: {'application/json': ['.json']}}]
+      });
+    } else {
+      var picked = await window.showOpenFilePicker({multiple: false});
+      handle = picked[0];
+    }
+    await attachFile(handle, true);
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    toast('Не удалось выбрать файл: ' + e.message);
+  }
+}
+
+async function attachFile(handle, saveHandleToo) {
+  var perm = await handle.queryPermission({mode: 'readwrite'});
+  if (perm !== 'granted') perm = await handle.requestPermission({mode: 'readwrite'});
+  if (perm !== 'granted') { toast('Нет разрешения на запись в файл'); return false; }
+  fileHandle = handle;
+  usingFile = true;
+  if (saveHandleToo) idbSet('fileHandle', handle);
+  var data = await readFileFromHandle(handle);
+  if (data) {
+    STORE = data;
+    if (!STORE.stages) STORE.stages = defaultStages();
+    normCompanies();
+    normCards();
+    normalizeLayout();
+    if (!Array.isArray(STORE.managers)) STORE.managers = [];
+  } else {
+    STORE = {cards: [], companies: [], managers: [], stages: []};
+    await persistToFile();
+  }
+  updateFilebar();
+  initAutocompleteAll();
+  initTimeSliders();
+  applyWaveFromStore();
+  render();
+  toast('Файл подключён: ' + (handle.name || ''));
+  return true;
+}
+
+async function readFileFromHandle(handle) {
+  try {
+    var f = await handle.getFile();
+    if (f.size === 0) return null;
+    var text = await f.text();
+    var data = JSON.parse(text);
+    if (data && Array.isArray(data.cards)) return data;
+    return null;
+  } catch (e) { return null; }
+}
+
+async function persistToFile() {
+  if (!fileHandle) return false;
+  try {
+    var writable = await fileHandle.createWritable();
+    await writable.write(JSON.stringify(STORE));
+    await writable.close();
+    return true;
+  } catch (e) { console.error('file write error', e); return false; }
+}
+
+function saveToLocalStorage() {
+  try { localStorage.setItem(LS_KEY, JSON.stringify(STORE)); } catch (e) {}
+}
+function loadFromLocalStorage() {
+  try {
+    var raw = localStorage.getItem(LS_KEY);
+    if (raw) {
+      var data = JSON.parse(raw);
+      if (data && Array.isArray(data.cards)) STORE = data;
+    }
+  } catch (e) {}
+}
+
+/* ===== Обмен с сервером: чтение, запись, слежение за файлом ===== */
+
+function apiSetState(msg, bad) {
+  var el = document.getElementById('api-state');
+  if (el) {
+    el.textContent = msg;
+    el.style.color = bad ? '#f87171' : '';
+  }
+}
+
+function apiSave() {
+  if (API_SAVE_TIMER) clearTimeout(API_SAVE_TIMER);
+  API_SAVE_TIMER = setTimeout(apiSaveNow, 350);
+}
+
+function apiSaveNow() {
+  API_SAVE_TIMER = null;
+  apiSetState('пишу…');
+  fetch('/api/store', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(STORE)
+  }).then(function(r) { return r.json(); }).then(function(j) {
+    if (j && j.rev) API_REV = j.rev;
+    if (j && j.ok) apiSetState('сохранено ' + new Date().toLocaleTimeString().slice(0, 5));
+    else apiSetState('не сохранилось: ' + ((j && j.error) || '?'), true);
+  }).catch(function(e) {
+    apiSetState('сервер не ответил: ' + e.message, true);
+  });
+}
+
+function apiLoad() {
+  return fetch('/api/store', {cache: 'no-store'})
+    .then(function(r) { return r.json(); })
+    .then(function(j) {
+      API_REV = (j && j.rev) || 0;
+      return (j && j.store) ? j.store : null;
+    });
+}
+
+function applyStoreData(data) {
+  STORE = (data && Array.isArray(data.cards)) ? data : {cards: [], companies: [], managers: [], stages: []};
+  if (!STORE.stages || !STORE.stages.length) STORE.stages = defaultStages();
+  normCompanies();
+  normCards();
+  normalizeLayout();
+  if (!Array.isArray(STORE.managers)) STORE.managers = [];
+}
+
+// чужое изменение файла (Задолбайка дописала часы) подхватываем сами
+function apiPoll() {
+  if (!API_MODE || API_OFF) return;
+  if (API_SAVE_TIMER) return;           // сами сейчас пишем
+  if (editingId !== null) return;       // открыта карточка — не мешаем
+  fetch('/api/store', {cache: 'no-store'})
+    .then(function(r) { return r.json(); })
+    .then(function(j) {
+      if (!j || !j.rev || j.rev === API_REV) return;
+      API_REV = j.rev;
+      applyStoreData(j.store);
+      initAutocompleteAll();
+      initTimeSliders();
+      fillStageSelect();
+      renderCompaniesList();
+      render();
+      toast('Данные обновились из файла');
+    }).catch(function() {});
+}
+
+function apiWatch() {
+  if (!API_MODE || API_OFF) return;
+  setInterval(apiPoll, 4000);
+  // вернулся на вкладку — сразу проверяем, не изменился ли файл
+  document.addEventListener('visibilitychange', function() {
+    if (!document.hidden) apiPoll();
+  });
+}
+
+function persist() {
+  if (API_MODE && !API_OFF) { apiSave(); return; }
+  if (usingFile && fileHandle) persistToFile();
+  else saveToLocalStorage();
+}
+
+function updateFilebar() {
+  var bar = document.getElementById('filebar');
+  bar.classList.add('show');
+}
+
+async function init() {
+  // страница открыта с сервера (zadolbayka.exe) — работаем с файлом напрямую
+  if (API_MODE && !API_OFF) {
+    try {
+      var ping = await fetch('/api/ping', { cache: 'no-store' }).then(function(r) { return r.json(); });
+      if (ping && ping.ok) {
+        API_FILE = ping.file || '';
+        var data = await apiLoad();
+        applyStoreData(data);
+        updateFilebar();
+        apiSetState(API_FILE ? ('файл: ' + API_FILE) : 'сервер подключён');
+        fillStageSelect();
+        initAutocompleteAll();
+        initTimeSliders();
+        applyWaveFromStore();
+        initWaveControls();
+        render();
+        updateStageHeader();
+        window.addEventListener('resize', function() { render(); updateStageHeader(); });
+        apiWatch();
+        return;
+      }
+    } catch (e) {}
+    API_OFF = true; // сервера нет — работаем как раньше, через браузерное хранилище
+  }
+
+  var h = await idbGet('fileHandle');
+  if (h && h.queryPermission) {
+    try {
+      var perm = await h.queryPermission({mode: 'readwrite'});
+      if (perm === 'granted') { await attachFile(h, false); return; }
+    } catch (e) {}
+  }
+  usingFile = false;
+  fileHandle = null;
+  loadFromLocalStorage();
+  if (!STORE.stages) STORE.stages = defaultStages();
+  normCompanies();
+  normCards();
+  normalizeLayout();
+  if (!Array.isArray(STORE.managers)) STORE.managers = [];
+  updateFilebar();
+  fillStageSelect();
+  initAutocompleteAll();
+  initTimeSliders();
+  applyWaveFromStore();
+  initWaveControls();
+  render();
+  window.addEventListener('resize', function() { render(); updateStageHeader(); });
+  if (!fileSupported()) toast('Внимание: этот браузер не пишет в файлы. Chrome/Edge — пишут.');
+}
+
+/* ============ ВОЛНА МИГАНИЯ: расчёт и ползунки в шапке ============ */
+
+// задержка мигания для точки, стоящей на расстоянии dist по доске.
+// всегда отрицательная — точка сразу в нужной фазе, волна видна без раскачки
+function attDelay(dist) {
+  var frac = ((dist / ATT_WAVE) % 1 + 1) % 1;
+  return (frac - 1) * ATT_PERIOD;
+}
+
+// переставить задержки уже нарисованным точкам (после движения ползунка)
+function applyWaveDelays() {
+  var cards = document.querySelectorAll('#board .card');
+  for (var i = 0; i < cards.length; i++) {
+    var el = cards[i];
+    var x = parseFloat(el.style.left) || 0;
+    var y = parseFloat(el.style.top) || 0;
+    var dots = el.querySelectorAll('.att-dot');
+    for (var j = 0; j < dots.length; j++) {
+      dots[j].style.animationDelay = attDelay(x + y * 0.6 + j * ATT_DOT_STEP).toFixed(3) + 's';
+    }
+  }
+}
+
+function waveShowValues() {
+  var p = document.getElementById('wave-period-v');
+  if (!p) return;
+  p.textContent = ATT_PERIOD.toFixed(1) + ' с';
+  document.getElementById('wave-wave-v').textContent = ATT_WAVE;
+  document.getElementById('wave-step-v').textContent = ATT_DOT_STEP;
+}
+
+// применить текущие значения: CSS-длительность, ползунки, задержки точек
+function applyWaveSettings(save) {
+  document.documentElement.style.setProperty('--att-period', ATT_PERIOD + 's');
+  var i1 = document.getElementById('wave-period');
+  var i2 = document.getElementById('wave-wave');
+  var i3 = document.getElementById('wave-step');
+  if (i1) {
+    i1.value = ATT_PERIOD; i2.value = ATT_WAVE; i3.value = ATT_DOT_STEP;
+    waveShowValues();
+  }
+  applyWaveDelays();
+  if (save) {
+    STORE.wave = {period: ATT_PERIOD, wave: ATT_WAVE, step: ATT_DOT_STEP};
+    persist();
+  }
+}
+
+function numOr(v, def) {
+  if (v === undefined || v === null || v === '') return def;
+  var n = Number(v);
+  return isFinite(n) ? n : def;
+}
+
+// достать сохранённые значения из данных (файла или браузера)
+function applyWaveFromStore() {
+  var w = STORE.wave || {};
+  ATT_PERIOD = Math.min(3, Math.max(0.4, numOr(w.period, 1.2)));
+  ATT_WAVE = Math.min(4000, Math.max(400, numOr(w.wave, 1600)));
+  ATT_DOT_STEP = Math.min(300, Math.max(0, numOr(w.step, 80)));
+  applyWaveSettings(false);
+}
+
+function initWaveControls() {
+  [['wave-period', function(v) { ATT_PERIOD = v; }],
+   ['wave-wave', function(v) { ATT_WAVE = v; }],
+   ['wave-step', function(v) { ATT_DOT_STEP = v; }]].forEach(function(pair) {
+    var el = document.getElementById(pair[0]);
+    if (!el) return;
+    el.addEventListener('input', function() {
+      pair[1](Number(el.value));
+      applyWaveSettings(true);
+    });
+  });
+}
+
+/* ============ УТИЛИТЫ ============ */
+
+function fmt(d) {
+  if (!d) return '';
+  var p = d.split('-');
+  if (p.length === 3) return p[2] + '.' + p[1] + '.' + p[0];
+  return d;
+}
+function todayISO() {
+  var d = new Date();
+  return d.getFullYear() + '-' + ('0'+(d.getMonth()+1)).slice(-2) + '-' + ('0'+d.getDate()).slice(-2);
+}
+function parseDDMMYYYY(s) {
+  if (!s) return null;
+  var p = s.split(' ')[0].split('.');
+  if (p.length < 3) return null;
+  return p[2] + '-' + p[1] + '-' + p[0];
+}
+// «дд.мм.гггг [чч:мм]» -> «гггг-мм-дд [чч:мм]»; без времени — конец дня (23:59)
+function toISOWithTime(s) {
+  if (!s) return null;
+  var parts = s.split(' ');
+  var d = parts[0].split('.');
+  if (d.length < 3) return null;
+  var iso = d[2] + '-' + d[1] + '-' + d[0];
+  if (parts[1]) return iso + ' ' + parts[1];
+  return iso + ' 23:59';
+}
+// текущий момент «гггг-мм-дд чч:мм»
+function nowISO() {
+  var d = new Date();
+  var hh = ('0'+d.getHours()).slice(-2);
+  var mi = ('0'+d.getMinutes()).slice(-2);
+  return d.getFullYear() + '-' + ('0'+(d.getMonth()+1)).slice(-2) + '-' + ('0'+d.getDate()).slice(-2) + ' ' + hh + ':' + mi;
+}
+// статус срока: overdue — прошёл (с учётом времени), today — сегодня и ещё не прошёл, '' — обычный
+function deadlineClass(c) {
+  var iso = toISOWithTime(c.deadline);
+  if (!iso) return '';
+  var now = nowISO();
+  if (iso < now && c.stage !== 'выполнено') return 'overdue';
+  if (iso.slice(0, 10) === now.slice(0, 10)) return 'today';
+  return '';
+}
+function splitDT(s) {
+  if (!s) return {date: '', time: ''};
+  var p = s.split(' ');
+  return {date: p[0] || '', time: p[1] || ''};
+}
+// момент срока в миллисекундах (без времени — конец дня)
+function deadlineTs(s) {
+  var iso = toISOWithTime(s);
+  if (!iso) return null;
+  var t = new Date(iso.replace(' ', 'T') + ':00').getTime();
+  return isNaN(t) ? null : t;
+}
+// остаток в виде ЧЧ:ММ:СС (часы могут быть больше суток)
+function fmtCountdown(ms) {
+  var s = Math.floor(Math.abs(ms) / 1000);
+  var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  function p2(n) { return (n < 10 ? '0' : '') + n; }
+  return p2(h) + ':' + p2(m) + ':' + p2(sec);
+}
+// раз в секунду обновляем все отсчёты на доске
+function updateCountdowns() {
+  var now = Date.now();
+  document.querySelectorAll('.card-cd').forEach(function(el) {
+    var ts = Number(el.dataset.ts || 0);
+    if (!ts) { el.textContent = '--:--:--'; return; }
+    var ms = ts - now;
+    el.textContent = fmtCountdown(ms);
+    el.className = 'card-cd' + (ms < 0 ? ' over' : (ms < 3600000 ? ' warn' : ''));
+  });
+}
+setInterval(updateCountdowns, 1000);
+function stageColor(name) {
+  var s = getStages().find(function(x) { return x.name === name; });
+  return s ? s.color : '#64748b';
+}
+// стадия с итогом по часам: «выполнено», если её нет — последняя
+function doneStageName() {
+  var stages = getStages();
+  for (var i = 0; i < stages.length; i++) {
+    if (String(stages[i].name).trim().toLowerCase() === 'выполнено') return stages[i].name;
+  }
+  return stages.length ? stages[stages.length - 1].name : null;
+}
+// цвет вида #rrggbb → rgba(...) с нужной прозрачностью
+function hexA(hex, a) {
+  var h = String(hex || '').replace('#', '');
+  if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+  var num = parseInt(h, 16);
+  if (isNaN(num)) return 'rgba(59,130,246,' + a + ')';
+  return 'rgba(' + ((num >> 16) & 255) + ',' + ((num >> 8) & 255) + ',' + (num & 255) + ',' + a + ')';
+}
+// плашки «всего часов» по всем стадиям: строим заново при каждом render()
+function buildBandTotals(stages) {
+  var band = document.getElementById('board-topband');
+  if (!band) return;
+  band.innerHTML = '';
+  bandBadges = [];
+  columnStages(stages).forEach(function(stage) {
+    var sum = 0;
+    (STORE.cards || []).forEach(function(c) {
+      if (c.stage === stage.name) sum += cardHours(c);
+    });
+    var col = stage.color || '#3b82f6';
+    var b = document.createElement('div');
+    b.className = 'bt-total';
+    b.style.borderColor = hexA(col, 0.45);
+    b.style.background = hexA(col, 0.12);
+    b.title = 'Сумма часов по задачам в стадии «' + stage.name + '»';
+    var n = document.createElement('span');
+    n.className = 'bt-num';
+    n.style.color = col;
+    n.textContent = sum;
+    var u = document.createElement('span');
+    u.className = 'bt-unit';
+    u.style.color = col;
+    u.textContent = 'ч';
+    b.appendChild(n); b.appendChild(u);
+    band.appendChild(b);
+    bandBadges.push({stage: stage, el: b});
+  });
+}
+function fillStageSelect() {
+  var sel = document.getElementById('f-stage');
+  sel.innerHTML = '';
+  getStages().forEach(function(s) {
+    var o = document.createElement('option');
+    o.value = s.name;
+    o.textContent = s.name;
+    sel.appendChild(o);
+  });
+}
+function boardRect() {
+  var el = document.getElementById('board');
+  var r = el.getBoundingClientRect();
+  return {w: r.width, h: r.height, left: r.left, top: r.top};
+}
+
+/* ============ ЗУМ И ПАНОРАМА ============ */
+
+function applyTransform() {
+  var board = document.getElementById('board');
+  board.style.transform = 'translate(' + panX + 'px,' + panY + 'px) scale(' + zoom + ')';
+  document.getElementById('zoom-label').textContent = Math.round(zoom * 100) + '%';
+  updateStageHeader();
+}
+
+// шапка стадий: названия липнут над своими зонами, едут при панораме
+function updateStageHeader() {
+  var header = document.getElementById('stage-header');
+  if (!header) return;
+  var verts = columnStages(getStages());
+  var n = Math.max(1, verts.length);
+  var widths = verts.map(function(s) { return stageWidthOf(s, n); });
+  header.innerHTML = '';
+  // база: разница между левым краем области доски и левым краем панели названий
+  var wrap = document.querySelector('.board-wrap');
+  var base = 0;
+  if (wrap) {
+    var hr = header.getBoundingClientRect();
+    var wr = wrap.getBoundingClientRect();
+    base = wr.left - hr.left;
+  }
+  var x = 0;
+  verts.forEach(function(stage, i) {
+    var w = widths[i];
+    // левый край сегмента: база + позиция доски на экране (panX + мировая координата * zoom)
+    var left = base + panX + x * zoom;
+    var segW = w * zoom;
+    var seg = document.createElement('div');
+    seg.className = 'sh-seg';
+    seg.style.left = left + 'px';
+    seg.style.width = segW + 'px';
+    var dot = document.createElement('span');
+    dot.className = 'sh-dot';
+    dot.style.background = stage.color;
+    var row = document.createElement('div');
+    row.className = 'sh-row';
+    row.appendChild(dot);
+    row.appendChild(document.createTextNode(stage.name));
+    seg.appendChild(row);
+    header.appendChild(seg);
+    x += w;
+  });
+
+  // плашки «всего часов» — по одной на каждую колонку, по центру её зоны
+  if (bandBadges.length) {
+    var acc = 0;
+    verts.forEach(function(stage, i) {
+      var wq = widths[i];
+      bandBadges.forEach(function(bd) {
+        if (bd.stage === stage) {
+          bd.el.style.left = (panX + (acc + wq / 2) * zoom) + 'px';
+          bd.el.style.display = 'inline-flex';
+        }
+      });
+      acc += wq;
+    });
+  }
+  // ручки ширины стадий: держим их у верхнего края экрана и постоянной высоты,
+  // чтобы по доске можно было свободно двигаться и не зацепить их случайно
+  var handleH = Math.round(Math.min(200, Math.max(28, 40 / zoom)));
+  var handleW = Math.round(Math.max(8, 12 / zoom));
+  var gripW = Math.round(Math.max(2, 2 / zoom));
+  var gripIn = Math.round(Math.max(4, 6 / zoom));
+  // колонки начинаются под полосой, поэтому верх полосы вычитаем из мировой координаты
+  var hzNow = horizStageOf();
+  var columnsTop = hzNow ? bandH(hzNow) : 0;
+  var handleTop = Math.max(0, Math.round(-(34 + panY) / zoom - columnsTop));
+  document.querySelectorAll('#board .zone-resize').forEach(function(h) {
+    h.style.top = handleTop + 'px';
+    h.style.height = handleH + 'px';
+    h.style.width = handleW + 'px';
+    h.style.right = (-Math.round(handleW / 2)) + 'px';
+    h.style.setProperty('--grip-w', gripW + 'px');
+    h.style.setProperty('--grip-in', gripIn + 'px');
+  });
+}
+
+function zoomBy(delta, cx, cy) {
+  var old = zoom;
+  zoom = Math.min(2.5, Math.max(0.3, zoom + delta));
+  var wrap = document.getElementById('board-wrap') || document.querySelector('.board-wrap');
+  var wr = wrap.getBoundingClientRect();
+  if (cx === undefined) { cx = wr.width / 2; cy = wr.height / 2; }
+  // держим точку под курсором
+  var wx = (cx - panX) / old;
+  var wy = (cy - panY) / old;
+  panX = cx - wx * zoom;
+  panY = cy - wy * zoom;
+  applyTransform();
+}
+
+// панорама: левая или средняя кнопка по пустому месту (как было).
+// Рамка выделения — только с зажатым Ctrl и только по пустому месту.
+var panState = null;
+var marqState = null;
+
+function boardPointerDown(e) {
+  if (e.target.closest('.card') || e.target.closest('.zoom-controls')) return;
+  // Ctrl + левая по пустому месту — тянем квадрат выделения
+  if (e.button === 0 && (e.ctrlKey || e.metaKey)) {
+    startMarquee(e);
+    e.preventDefault();
+    return;
+  }
+  if (e.button === 1 || e.button === 0) {
+    panState = {x: e.clientX, y: e.clientY, px: panX, py: panY, moved: false};
+    e.preventDefault();
+  }
+}
+function boardPointerMove(e) {
+  if (!panState) return;
+  if (Math.abs(e.clientX - panState.x) > 3 || Math.abs(e.clientY - panState.y) > 3) panState.moved = true;
+  panX = panState.px + (e.clientX - panState.x);
+  panY = panState.py + (e.clientY - panState.y);
+  applyTransform();
+}
+function boardPointerUp() {
+  // клик по пустому месту без протяжки снимает выделение
+  if (panState && !panState.moved) clearSelection();
+  panState = null;
+}
+
+/* ---- рамка выделения: тянем по пустому месту, кого накрыла — те и выбраны ---- */
+
+function startMarquee(e) {
+  var box = document.createElement('div');
+  box.className = 'marquee';
+  document.body.appendChild(box);
+  marqState = {
+    x0: e.clientX, y0: e.clientY,
+    box: box,
+    // рамка добавляет к уже выбранным (Ctrl зажат всегда — без него тут панорама)
+    base: selIds.slice(),
+    moved: false
+  };
+  document.body.style.userSelect = 'none';
+}
+
+function onMarqueeMove(e) {
+  if (!marqState) return;
+  var dx = e.clientX - marqState.x0;
+  var dy = e.clientY - marqState.y0;
+  if (Math.abs(dx) > 3 || Math.abs(dy) > 3) marqState.moved = true;
+  var l = Math.min(e.clientX, marqState.x0);
+  var t = Math.min(e.clientY, marqState.y0);
+  var w = Math.abs(dx);
+  var h = Math.abs(dy);
+  marqState.box.style.left = l + 'px';
+  marqState.box.style.top = t + 'px';
+  marqState.box.style.width = w + 'px';
+  marqState.box.style.height = h + 'px';
+  if (!marqState.moved) return;
+  var hit = [];
+  document.querySelectorAll('#board .card').forEach(function(el) {
+    var r = el.getBoundingClientRect();
+    if (r.right >= l && r.left <= l + w && r.bottom >= t && r.top <= t + h) hit.push(el.dataset.id);
+  });
+  var next = marqState.base.slice();
+  hit.forEach(function(id) { if (next.indexOf(id) < 0) next.push(id); });
+  selIds = next;
+  paintSelection();
+}
+
+function endMarquee() {
+  if (!marqState) return;
+  var moved = marqState.moved;
+  if (marqState.box && marqState.box.parentNode) marqState.box.parentNode.removeChild(marqState.box);
+  document.body.style.userSelect = '';
+  marqState = null;
+  // клик по пустому месту без протяжки — снять выделение
+  if (!moved) clearSelection();
+}
+
+document.getElementById('board').addEventListener('pointerdown', boardPointerDown);
+document.addEventListener('pointermove', boardPointerMove);
+document.addEventListener('pointerup', boardPointerUp);
+document.addEventListener('pointermove', onMarqueeMove);
+document.addEventListener('pointerup', endMarquee);
+document.addEventListener('pointercancel', endMarquee);
+document.getElementById('board').addEventListener('wheel', function(e) {
+  if (e.ctrlKey) {
+    e.preventDefault();
+    var wrap = document.querySelector('.board-wrap');
+    var wr = wrap.getBoundingClientRect();
+    zoomBy(e.deltaY > 0 ? -0.1 : 0.1, e.clientX - wr.left, e.clientY - wr.top);
+  }
+}, {passive: false});
+
+/* ============ РЕНДЕР ============ */
+
+// изменение ширины зоны прямо на доске
+var zoneResizeState = null;
+function startZoneResize(stage, startW, e) {
+  zoneResizeState = {
+    stage: stage,
+    startW: startW,
+    startX: e.clientX,
+    lastW: startW
+  };
+  document.body.style.userSelect = 'none';
+  document.body.style.cursor = 'ew-resize';
+  e.target.classList.add('dragging');
+}
+function onZoneResizeMove(e) {
+  if (!zoneResizeState) return;
+  var dx = (e.clientX - zoneResizeState.startX) / zoom;
+  var w = Math.max(80, Math.round(zoneResizeState.startW + dx));
+  zoneResizeState.lastW = w;
+  zoneResizeState.stage.width = w;
+  render();
+}
+function endZoneResize(e) {
+  if (!zoneResizeState) return;
+  zoneResizeState.stage.width = zoneResizeState.lastW;
+  persist();
+  zoneResizeState = null;
+  document.body.style.userSelect = '';
+  document.body.style.cursor = '';
+  document.querySelectorAll('.zone-resize.dragging').forEach(function(x) { x.classList.remove('dragging'); });
+  render();
+}
+document.addEventListener('pointermove', onZoneResizeMove);
+document.addEventListener('pointerup', endZoneResize);
+document.addEventListener('pointercancel', endZoneResize);
+
+function render() {
+  applyRotBtn();
+  var board = document.getElementById('board');
+  board.innerHTML = '';
+  var rect = boardRect();
+  boardW = 5000;
+  boardH = 5000;
+  var stages = getStages();
+
+  var callToday = 0, overdue = 0;
+  var today = todayISO();
+  var counts = {};
+  STORE.cards.forEach(function(c) {
+    counts[c.stage] = (counts[c.stage] || 0) + 1;
+    if (deadlineClass(c) === 'overdue') overdue++;
+    var cl = parseDDMMYYYY(c.call);
+    if (cl === today) callToday++;
+  });
+  document.getElementById('stat-call').textContent = callToday;
+  document.getElementById('stat-overdue').textContent = overdue;
+
+  // зоны стадий: ширина каждой хранится (или равная доля), позиция — накоплением.
+  // Горизонтальная стадия — полосой во всю ширину над колонками, остальные — колонки под ней.
+  var hzStage = horizStageOf(stages);
+  var verts = columnStages(stages);
+  var vn = Math.max(1, verts.length);
+  var bandTop = hzStage ? bandH(hzStage) : 0;
+  var curX = 0;
+  verts.forEach(function(stage, i) {
+    var z = document.createElement('div');
+    z.className = 'zone';
+    z.dataset.stage = stage.name;
+    var zw = stageWidthOf(stage, vn);
+    z.style.left = curX + 'px';
+    z.style.top = bandTop + 'px';
+    z.style.bottom = 'auto';
+    z.style.height = (boardH - bandTop) + 'px';
+    z.style.width = zw + 'px';
+    curX += zw;
+    // хендл изменения ширины (не у последней зоны)
+    if (i < verts.length - 1) {
+      var h = document.createElement('div');
+      h.className = 'zone-resize';
+      h.title = 'Потянуть за насечку — ширина стадии';
+      if (zoneResizeState && zoneResizeState.stage === stage) h.classList.add('dragging');
+      h.addEventListener('pointerdown', function(e) {
+        e.preventDefault();
+        e.stopPropagation();
+        startZoneResize(stage, zw, e);
+      });
+      z.appendChild(h);
+    }
+    board.appendChild(z);
+  });
+  // полоса горизонтальной стадии: тянется на всю ширину доски
+  if (hzStage) {
+    var bcol = hzStage.color || '#3b82f6';
+    var bz = document.createElement('div');
+    bz.className = 'zone zone-horiz';
+    bz.dataset.stage = hzStage.name;
+    bz.style.left = '0px';
+    bz.style.top = '0px';
+    bz.style.bottom = 'auto';
+    bz.style.width = boardW + 'px';
+    bz.style.height = bandTop + 'px';
+    bz.style.background = hexA(bcol, 0.07);
+    bz.style.borderRight = 'none';
+    bz.style.borderBottom = '1px dashed ' + hexA(bcol, 0.5);
+    bz.title = 'Стадия «' + hzStage.name + '»: полоса над всеми колонками';
+    board.appendChild(bz);
+  }
+
+  // карточки — свободно, по мировым координатам
+  STORE.cards.forEach(function(c) {
+    var el = cardEl(c);
+    el.style.left = (c.x || 0) + 'px';
+    el.style.top = (c.y || 0) + 'px';
+    el.style.borderLeftColor = stageColor(c.stage);
+    if (c.w) el.style.width = c.w + 'px';
+    if (c.h) el.style.minHeight = c.h + 'px';
+    if (c.rot) el.style.transform = 'rotate(' + c.rot + 'deg)';
+    board.appendChild(el);
+  });
+
+  buildBandTotals(stages);
+  updateBandBar(hzStage);
+  applyTransform();
+  updateCountdowns();
+}
+
+function clampX_(x) {
+  var v = Number(x);
+  if (isNaN(v)) v = 20;
+  return Math.max(8, Math.min(v, boardW - 260));
+}
+function clampY_(y) {
+  var v = Number(y);
+  if (isNaN(v)) v = 40;
+  return Math.max(8, Math.min(v, boardH - 60));
+}
+
+function defaultPos(c) {
+  // карточка горизонтальной стадии — в свободный слот полосы
+  if (stageHorizByName(c.stage)) {
+    var bx = 12, by = 14;
+    while (bx < boardW - 260) {
+      var busyBand = STORE.cards.some(function(o) {
+        if (o.id === c.id || o.stage !== c.stage) return false;
+        return Math.abs((o.x || 0) - bx) < 250 && Math.abs((o.y || 0) - by) < 80;
+      });
+      if (!busyBand) break;
+      bx += 258;
+    }
+    return {x: bx, y: by};
+  }
+  // первая свободная позиция в своей колонке (ширины зон как на доске)
+  var stages = getStages();
+  var verts = columnStages(stages);
+  var n = Math.max(1, verts.length);
+  var idx = Math.max(0, verts.findIndex(function(s) { return s.name === c.stage; }));
+  // позиция зоны = накопление ширин слева (как в render)
+  var x = 12;
+  for (var i = 0; i < idx; i++) x += stageWidthOf(verts[i], n);
+  var y = (horizStageOf(stages) ? bandH(horizStageOf(stages)) : 0) + 20;
+  // сдвиг вниз, если место занято
+  var occupied = true;
+  while (occupied && y < boardH - 60) {
+    occupied = STORE.cards.some(function(o) {
+      if (o.id === c.id || o.stage !== c.stage) return false;
+      return Math.abs((o.x || 0) - x) < 250 && Math.abs((o.y || 0) - y) < 80;
+    });
+    if (occupied) y += 90;
+  }
+  return {x: x, y: y};
+}
+
+function cardEl(c) {
+  var el = document.createElement('div');
+  el.className = 'card';
+  el.dataset.id = c.id;
+  if (isSelected(c.id)) el.classList.add('selected');
+
+  // ручное перетаскивание: pointerdown — старт, pointermove/up — глобально
+  el.addEventListener('pointerdown', function(e) {
+    // Ctrl+клик: по невыделенной — добавить, по выделенной — тянуть всю пачку
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      el.classList.remove('hovering');
+      if (isSelected(c.id) && selIds.length > 1) {
+        startDrag(el, c, e);   // Ctrl+протяжка по выделенной карточке двигает всю пачку
+      } else {
+        toggleSelected(c.id);  // иначе просто отмечаем / снимаем отметку
+      }
+      return;
+    }
+    // обычный клик по невыделенной карточке сбрасывает пачку
+    if (selIds.length && !isSelected(c.id)) clearSelection();
+    startDrag(el, c, e);
+  });
+
+  // при наведении карточка увеличивается (компенсируя масштаб доски), чтобы читалось
+  el.addEventListener('mouseenter', function() {
+    if (dragState && dragState.id === c.id) return; // уже тащим — не расширять
+    el.classList.add('hovering');
+    // ширина: расширяем до читаемой (мировые px), чтобы контент не был столбиком
+    var oldW = Number(c.w) || 240;
+    var newW = Math.max(oldW, 240);
+    if (newW !== oldW) {
+      c._hoverW = oldW;
+      el.style.width = newW + 'px';
+    }
+    var oldRect = el.getBoundingClientRect();
+    var s = 1 / zoom;
+    // scale от центра не двигает центр — компенсируем только смещение
+    // центра из-за смены ширины/высоты (мировые px)
+    var tx = -(newW - oldW) / 2;
+    var oldH = (c.h || 40);
+    var newH = oldH * (newW / oldW);
+    var ty = -(newH - oldH) / 2;
+    var t = 'translate(' + tx + 'px,' + ty + 'px) ';
+    if (c.rot) t += 'rotate(' + c.rot + 'deg) ';
+    t += 'scale(' + s + ')';
+    el.style.transform = t.trim();
+  });
+  el.addEventListener('mousemove', function(e) {
+    if (!el.classList.contains('hovering')) return;
+    // координаты курсора внутри карточки (в %)
+    var r = el.getBoundingClientRect();
+    var mx = (e.clientX - r.left) / r.width * 100;
+    var my = (e.clientY - r.top) / r.height * 100;
+    el.style.setProperty('--mx', mx + '%');
+    el.style.setProperty('--my', my + '%');
+  });
+  el.addEventListener('mouseleave', function() {
+    el.classList.remove('hovering');
+    if (c._hoverW) {
+      el.style.width = c._hoverW + 'px';
+      c._hoverW = null;
+    }
+    // вернуть обычный transform (только поворот); left/top не менялись
+    el.style.transform = c.rot ? 'rotate(' + c.rot + 'deg)' : '';
+  });
+
+  var name = document.createElement('div');
+  name.className = 'name';
+  var sticker = companySticker(c.name);
+  if (sticker) {
+    var stEl = document.createElement('span');
+    stEl.className = 'card-sticker';
+    stEl.textContent = sticker;
+    stEl.style.marginRight = '5px';
+    name.appendChild(stEl);
+  }
+  name.appendChild(document.createTextNode(c.name));
+  // сколько новых задач пришло из Б24 — видно, даже если карточка свёрнута
+  var newCount = (c.items || []).filter(function(it) { return it.is_new; }).length;
+  if (newCount) {
+    var cnt = document.createElement('span');
+    cnt.className = 'badge-new count';
+    cnt.textContent = '+' + newCount;
+    cnt.title = 'Новых задач из Битрикс24: ' + newCount + ' — клик, чтобы снять метки';
+    cnt.addEventListener('pointerdown', function(e) { e.stopPropagation(); });
+    cnt.addEventListener('click', function(e) {
+      e.stopPropagation();
+      (c.items || []).forEach(function(it) { it.is_new = false; });
+      persist();
+      render();
+    });
+    name.appendChild(document.createTextNode(' '));
+    name.appendChild(cnt);
+  }
+
+  var body = document.createElement('div');
+  body.className = 'card-body';
+  var items = hasRealTasks(c) ? c.items : [];
+  // каждая задача карточки: «что делаем» + свой комментарий (+ часы, если задач несколько)
+  items.forEach(function(it) {
+    var row = document.createElement('div');
+    row.className = 'item';
+    var head = document.createElement('div');
+    head.className = 'item-head';
+    var task = document.createElement('div');
+    task.className = 'task';
+    task.textContent = it.task || '';
+    if (!it.task) task.style.display = 'none';
+    head.appendChild(task);
+    // метка «новая»: задача пришла из Битрикс24 и ещё не открыта
+    if (it.is_new) {
+      var nb = document.createElement('span');
+      nb.className = 'badge-new';
+      nb.textContent = 'новая';
+      nb.title = 'Из Битрикс24' + (it.b24 ? ' №' + it.b24 : '') + ' — клик, чтобы снять метку';
+      nb.addEventListener('pointerdown', function(e) { e.stopPropagation(); });
+      nb.addEventListener('click', function(e) {
+        e.stopPropagation();
+        it.is_new = false;
+        persist();
+        render();
+      });
+      head.appendChild(nb);
+    }
+    // часы задачи: план, правится кликом прямо на карточке
+    var chip = document.createElement('div');
+    chip.className = 'item-hours';
+    var planH = Number(it.hours) || 0;
+    chip.textContent = planH + ' ч';
+    if (!planH) chip.classList.add('zero');
+    chip.title = 'Часы по задаче — клик, чтобы изменить';
+    chip.addEventListener('pointerdown', function(e) { e.stopPropagation(); });
+    chip.addEventListener('click', function(e) {
+      e.stopPropagation();
+      editHoursInline(chip, it);
+    });
+    head.appendChild(chip);
+    row.appendChild(head);
+    var notes = document.createElement('div');
+    notes.className = 'notes';
+    notes.textContent = it.notes || '';
+    row.appendChild(notes);
+    row._idx = body.querySelectorAll('.item').length;
+    body.appendChild(row);
+  });
+  // Свёрнутая карточка: первые две задачи видны, остальные под кнопкой.
+  var SHOW_FIRST = 2;
+  if (items.length > SHOW_FIRST) {
+    var extra = body.querySelectorAll('.item');
+    for (var ei = SHOW_FIRST; ei < extra.length; ei++) {
+      extra[ei].classList.add('extra');
+    }
+    var hiddenN = extra.length - SHOW_FIRST;
+    var more = document.createElement('div');
+    more.className = 'more-toggle';
+    var isOpen = !!expandedCards[c.id];
+    if (isOpen) body.classList.add('expanded');
+    more.textContent = isOpen ? 'свернуть ▴' : ('ещё ' + hiddenN + ' ▾');
+    more.title = 'Показать все задачи карточки';
+    more.addEventListener('pointerdown', function(e) { e.stopPropagation(); });
+    more.addEventListener('click', function(e) {
+      e.stopPropagation();
+      isOpen = !isOpen;
+      expandedCards[c.id] = isOpen;
+      body.classList.toggle('expanded', isOpen);
+      more.textContent = isOpen ? 'свернуть ▴' : ('ещё ' + hiddenN + ' ▾');
+    });
+    body.appendChild(more);
+  }
+  // два индикатора справа: план (сверху) и факт (снизу)
+  var planH = cardPlan(c);
+  var factH = factHours(c);
+  var editablePlan = (items.length === 0);
+  var hWrap = document.createElement('div');
+  hWrap.className = 'marks';
+
+  var planEl = document.createElement('div');
+  planEl.className = 'mark plan' + (editablePlan ? ' editable' : '') + (planH ? '' : ' zero');
+  planEl.title = editablePlan
+    ? 'План не задан — клик, чтобы вписать часы'
+    : 'План: сумма часов по задачам (' + planH + ' ч)';
+  var pVal = document.createElement('span');
+  pVal.className = 'val';
+  pVal.textContent = planH;
+  var pUnit = document.createElement('span');
+  pUnit.className = 'unit';
+  pUnit.textContent = 'план';
+  planEl.appendChild(pVal);
+  planEl.appendChild(pUnit);
+  if (editablePlan) {
+    planEl.addEventListener('pointerdown', function(e) { e.stopPropagation(); });
+    planEl.addEventListener('click', function(e) {
+      e.stopPropagation();
+      editPlanInline(planEl, c);
+    });
+  } else {
+    planEl.addEventListener('pointerdown', function(e) { e.stopPropagation(); });
+    planEl.addEventListener('click', function(e) {
+      e.stopPropagation();
+      openTasksPop(planEl, c);
+    });
+  }
+
+  var factEl = document.createElement('div');
+  factEl.className = 'mark fact' + (factH ? '' : ' zero');
+  factEl.title = factH
+    ? 'Факт из «Задолбайки»: ' + factH + ' ч' + (factH > planH ? ' — больше плана' : '')
+    : 'Факт из «Задолбайки»: пока ничего не записано';
+  var fVal = document.createElement('span');
+  fVal.className = 'val';
+  fVal.textContent = factH;
+  var fUnit = document.createElement('span');
+  fUnit.className = 'unit';
+  fUnit.textContent = 'факт';
+  factEl.appendChild(fVal);
+  factEl.appendChild(fUnit);
+
+  hWrap.appendChild(planEl);
+  hWrap.appendChild(factEl);
+  var meta = document.createElement('div');
+  meta.className = 'meta';
+
+  var dl = parseDDMMYYYY(c.deadline);
+  var today = todayISO();
+  if (c.deadline) {
+    var dlEl = document.createElement('span');
+    dlEl.className = 'deadline ' + deadlineClass(c);
+    dlEl.textContent = 'до ' + c.deadline;
+    meta.appendChild(dlEl);
+  }
+  if (c.call) {
+    var callEl = document.createElement('span');
+    callEl.textContent = 'созвон ' + c.call;
+    meta.appendChild(callEl);
+  }
+  if (c.manager) {
+    var mgr = document.createElement('span');
+    mgr.textContent = c.manager;
+    meta.appendChild(mgr);
+  }
+
+  var menu = document.createElement('span');
+  menu.className = 'menu';
+  menu.textContent = '⋯';
+  menu.onclick = function(e) {
+    e.stopPropagation();
+    closeAllDropdowns();
+    var dd = menu.querySelector('.dropdown');
+    if (!dd) {
+      dd = document.createElement('div');
+      dd.className = 'dropdown open';
+      // признак «внимание»: три цвета-точки, включаются отдельно
+      function attItem(label, color, key) {
+        var d = document.createElement('div');
+        var dot = document.createElement('span');
+        dot.style.cssText = 'display:inline-block;width:9px;height:9px;border-radius:50%;background:' + color + ';margin-right:7px;vertical-align:middle';
+        d.appendChild(dot);
+        d.appendChild(document.createTextNode(label + (c.att && c.att[key] ? ' ✓' : '')));
+        d.onclick = function() {
+          if (!c.att) c.att = {};
+          c.att[key] = !c.att[key];
+          persist();
+          render();
+        };
+        return d;
+      }
+      var attRed = attItem('Красная', '#ef4444', 'red');
+      var attYellow = attItem('Жёлтая', '#eab308', 'yellow');
+      var attGreen = attItem('Зелёная', '#22c55e', 'green');
+      dd.appendChild(attRed); dd.appendChild(attYellow); dd.appendChild(attGreen);
+
+      // работа с задачами внутри карточки
+      var addTask = document.createElement('div');
+      addTask.textContent = '➕ Ещё задачу сюда';
+      addTask.onclick = function() { closeAllDropdowns(); openEdit(c); addItemRow(); };
+      var mergeIt = document.createElement('div');
+      mergeIt.textContent = '🔗 Объединить задачи клиента';
+      mergeIt.onclick = function() { closeAllDropdowns(); openMerge(c.id); };
+      dd.appendChild(addTask);
+      dd.appendChild(mergeIt);
+      if (items.length > 1) {
+        var splitIt = document.createElement('div');
+        splitIt.textContent = '✂ Разъединить задачи';
+        splitIt.onclick = function() { closeAllDropdowns(); splitCard(c.id); };
+        dd.appendChild(splitIt);
+      }
+
+      var del = document.createElement('div');
+      del.className = 'danger';
+      del.textContent = 'Удалить';
+      del.onclick = function() { removeCard(c.id); };
+      dd.appendChild(del);
+      menu.appendChild(dd);
+    } else {
+      dd.classList.toggle('open');
+    }
+  };
+  meta.appendChild(menu);
+  body.appendChild(meta);
+  el.appendChild(name); el.appendChild(body);
+  if (hWrap) el.appendChild(hWrap);
+
+  // обратный отсчёт до срока — пилюля снаружи карточки, под часами
+  var cdTs = deadlineTs(c.deadline);
+  if (cdTs) {
+    var cdEl = document.createElement('div');
+    cdEl.className = 'card-cd';
+    cdEl.dataset.ts = cdTs;
+    cdEl.title = 'До срока: ' + c.deadline;
+    // без оценки в часах квадрата нет — поднимаем отсчёт наверх
+    if (!totalH) cdEl.style.top = '10px';
+    el.appendChild(cdEl);
+  }
+
+  // ручка изменения размера (как окно Windows: тянешь угол — меняется размер)
+  var rs = document.createElement('div');
+  rs.className = 'resize-handle';
+  rs.title = 'Изменить размер';
+  rs.addEventListener('pointerdown', function(e) {
+    startResize(el, c, e);
+  });
+  el.appendChild(rs);
+
+  // ручка вращения — только когда вращение разрешено
+  if (rotEnabled()) {
+    var rh = document.createElement('div');
+    rh.className = 'rot-handle';
+    rh.textContent = '↻';
+    rh.title = 'Вращать';
+    rh.addEventListener('pointerdown', function(e) {
+      startRotate(el, c, e);
+    });
+    el.appendChild(rh);
+  }
+
+  // мигающие точки «внимание» — волной: фаза зависит от места карточки на доске,
+  // поэтому точки мигают не разом, а по очереди, слева-направо и сверху вниз.
+  // Числа ATT_PERIOD / ATT_WAVE / ATT_DOT_STEP — в начале скрипта.
+  var attFlags = c.att;
+  if (typeof attFlags === 'boolean') attFlags = {red: attFlags}; // старый формат
+  if (attFlags && typeof attFlags === 'object') {
+    var hasAtt = false;
+    var dotIdx = 0;
+    [['red', ''], ['yellow', ' att-yellow'], ['green', ' att-green']].forEach(function(pair) {
+      if (attFlags[pair[0]]) {
+        hasAtt = true;
+        var ad = document.createElement('div');
+        ad.className = 'att-dot' + pair[1];
+        // сдвиг волны: чем правее/ниже карточка, тем позже её черёд.
+        // задержка отрицательная — точка сразу попадает в нужную фазу, без ожидания первого мигания
+        var dist = (c.x || 0) + (c.y || 0) * 0.6 + dotIdx * ATT_DOT_STEP;
+        ad.style.animationDelay = attDelay(dist).toFixed(3) + 's';
+        el.appendChild(ad);
+        dotIdx++;
+      }
+    });
+    if (hasAtt) el.classList.add('has-att');
+  }
+
+  return el;
+}
+
+function closeAllDropdowns() {
+  document.querySelectorAll('.dropdown.open').forEach(function(d) { d.classList.remove('open'); });
+}
+document.addEventListener('click', function(e) {
+  if (!e.target.closest('.menu')) closeAllDropdowns();
+});
+
+/* ============ ВЫДЕЛЕНИЕ ПАЧКИ (Ctrl+клик) ============ */
+
+var selIds = [];   // id выделенных карточек, всегда строкой (у карточек id бывает числом)
+
+function isSelected(id) { return selIds.indexOf(String(id)) >= 0; }
+
+// перекрасить рамки и счётчик «Выбрано»
+function paintSelection() {
+  var cards = document.querySelectorAll('#board .card');
+  for (var i = 0; i < cards.length; i++) {
+    cards[i].classList.toggle('selected', isSelected(cards[i].dataset.id));
+  }
+  var badge = document.getElementById('sel-count');
+  if (badge) {
+    badge.style.display = selIds.length ? '' : 'none';
+    badge.querySelector('b').textContent = selIds.length;
+  }
+}
+
+function toggleSelected(id) {
+  id = String(id);
+  var i = selIds.indexOf(id);
+  if (i >= 0) selIds.splice(i, 1); else selIds.push(id);
+  paintSelection();
+}
+
+function clearSelection() {
+  if (!selIds.length) return;
+  selIds = [];
+  paintSelection();
+}
+
+// Esc — снять выделение
+document.addEventListener('keydown', function(e) {
+  if (e.key === 'Escape') clearSelection();
+});
+
+/* ============ ПЕРЕТАСКИВАНИЕ ============ */
+
+// Ручное перетаскивание указателем: карточка едет за курсором пиксель в пиксель.
+// Без сетки: куда отпустил — там и остаётся.
+var dragState = null;
+
+function startDrag(el, c, e) {
+  if (e.target.closest('.menu')) return; // не таскать за кнопку меню
+  e.preventDefault();
+  e.stopPropagation(); // не панорамировать доску
+  // снять увеличение от наведения — тащим обычную карточку (без прыжка)
+  el.classList.remove('hovering');
+  if (c._hoverW) {
+    el.style.width = c._hoverW + 'px';
+    c._hoverW = null;
+  }
+  el.style.transform = c.rot ? 'rotate(' + c.rot + 'deg)' : '';
+  var rect = el.getBoundingClientRect();
+  var board = document.getElementById('board').getBoundingClientRect();
+
+  // пачка: тянем карточку из выделения — едут все выделенные
+  var group = [];
+  if (isSelected(c.id) && selIds.length > 1) {
+    selIds.forEach(function(id) {
+      var cc = STORE.cards.find(function(x) { return String(x.id) === String(id); });
+      if (!cc || cc.id === c.id) return;
+      var ce = document.querySelector('#board .card[data-id="' + id + '"]');
+      if (!ce) return;
+      ce.classList.remove('hovering');
+      if (cc._hoverW) { ce.style.width = cc._hoverW + 'px'; cc._hoverW = null; }
+      ce.style.transform = cc.rot ? 'rotate(' + cc.rot + 'deg)' : '';
+      ce.classList.add('dragging');
+      group.push({c: cc, el: ce, x0: cc.x || 0, y0: cc.y || 0});
+      bringToFront(cc.id);
+    });
+  }
+
+  dragState = {
+    id: c.id,
+    el: el,
+    offsetX: (e.clientX - rect.left) / zoom,
+    offsetY: (e.clientY - rect.top) / zoom,
+    boardLeft: board.left,
+    boardTop: board.top,
+    moved: false,
+    ctrl: !!(e.ctrlKey || e.metaKey),
+    x0: c.x || 0,
+    y0: c.y || 0,
+    group: group
+  };
+  // поднять карточку на самый верх стопки
+  bringToFront(c.id);
+  el.classList.add('dragging');
+  el.style.left = ((rect.left - board.left) / zoom) + 'px';
+  el.style.top = ((rect.top - board.top) / zoom) + 'px';
+  document.body.style.userSelect = 'none';
+}
+
+// порядок наложения: последняя перетаскиваемая — сверху
+function bringToFront(id) {
+  var idx = STORE.cards.findIndex(function(c) { return String(c.id) === String(id); });
+  if (idx < 0) return;
+  var c = STORE.cards.splice(idx, 1)[0];
+  STORE.cards.push(c); // в конец = рисуется последней = выше всех
+  c.z = (c.z || 0) + 1; // метка порядка
+}
+
+function onDragMove(e) {
+  if (!dragState) return;
+  dragState.moved = true;
+  var x = (e.clientX - dragState.boardLeft) / zoom - dragState.offsetX;
+  var y = (e.clientY - dragState.boardTop) / zoom - dragState.offsetY;
+  x = Math.max(0, Math.min(x, 5000));
+  y = Math.max(0, Math.min(y, 5000));
+  dragState.el.style.left = x + 'px';
+  dragState.el.style.top = y + 'px';
+  // пачка едет вместе с ведущей карточкой, взаимное расположение сохраняется
+  if (dragState.group && dragState.group.length) {
+    var dx = x - dragState.x0;
+    var dy = y - dragState.y0;
+    dragState.group.forEach(function(g) {
+      g.el.style.left = Math.max(0, Math.min(g.x0 + dx, boardW - 40)) + 'px';
+      g.el.style.top = Math.max(0, Math.min(g.y0 + dy, boardH - 40)) + 'px';
+    });
+  }
+  // подсветка зоны под курсором
+  document.querySelectorAll('.zone.drag-over').forEach(function(z) { z.classList.remove('drag-over'); });
+  var zone = zoneAtPoint(e.clientX, e.clientY);
+  if (zone) zone.classList.add('drag-over');
+}
+
+function endDrag(e) {
+  if (!dragState) return;
+  var el = dragState.el;
+  var id = dragState.id;
+  var c = STORE.cards.find(function(x) { return x.id === id; });
+  var wasClick = !dragState.moved;
+  var group = dragState.group || [];
+  el.classList.remove('dragging');
+  document.body.style.userSelect = '';
+  document.querySelectorAll('.zone.drag-over').forEach(function(z) { z.classList.remove('drag-over'); });
+  if (c) {
+    var zone = zoneAtPoint(e.clientX, e.clientY);
+    var stage = zone && zone.dataset.stage ? zone.dataset.stage : null;
+    // позиции пишем всем участникам пачки, стадия — по зоне под курсором
+    var all = [{c: c, el: el}].concat(group);
+    all.forEach(function(g) {
+      var cc = g.c;
+      cc.x = Math.round(parseFloat(g.el.style.left) || 0);
+      cc.y = Math.round(parseFloat(g.el.style.top) || 0);
+      if (stage) cc.stage = stage;
+      // в полосе карточка не должна залезать на верхнюю границу доски
+      if (stageHorizByName(cc.stage)) cc.y = Math.max(6, cc.y);
+      g.el.classList.remove('dragging');
+    });
+    persist();
+    render();
+    // клик без движения: с Ctrl — снять отметку с карточки, без Ctrl — открыть задачу
+    if (wasClick) {
+      if (dragState.ctrl && selIds.length > 1) toggleSelected(id);
+      else openEdit(c);
+    }
+  }
+  dragState = null;
+}
+
+function zoneAtPoint(clientX, clientY) {
+  var zones = document.querySelectorAll('.zone');
+  for (var i = 0; i < zones.length; i++) {
+    var r = zones[i].getBoundingClientRect();
+    if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+      return zones[i];
+    }
+  }
+  return null;
+}
+
+// события на доске (делегирование): двигаем карточку под курсором
+document.addEventListener('pointermove', onDragMove);
+document.addEventListener('pointerup', endDrag);
+document.addEventListener('pointercancel', endDrag);
+
+/* ============ ВРАЩЕНИЕ МЫШКОЙ ============ */
+
+var rotState = null;
+
+function startRotate(el, c, e) {
+  e.preventDefault();
+  e.stopPropagation(); // не начинать перетаскивание карточки
+  var rect = el.getBoundingClientRect();
+  rotState = {
+    id: c.id,
+    el: el,
+    cx: rect.left + rect.width / 2,
+    cy: rect.top + rect.height / 2,
+    startAngle: c.rot || 0
+  };
+  document.body.style.userSelect = 'none';
+  document.body.style.cursor = 'grabbing';
+}
+
+function onRotateMove(e) {
+  if (!rotState) return;
+  var dx = e.clientX - rotState.cx;
+  var dy = e.clientY - rotState.cy;
+  var angle = Math.round(Math.atan2(dy, dx) * 180 / Math.PI);
+  // угол от горизонтали вправо: 0° — курсор справа от центра
+  var cur = (rotState.startAngle + 90 + angle + 360) % 360;
+  rotState.el.style.transform = 'rotate(' + cur + 'deg)';
+}
+
+function endRotate(e) {
+  if (!rotState) return;
+  var c = STORE.cards.find(function(x) { return x.id === rotState.id; });
+  if (c) {
+    var dx = e.clientX - rotState.cx;
+    var dy = e.clientY - rotState.cy;
+    var angle = Math.round(Math.atan2(dy, dx) * 180 / Math.PI);
+    c.rot = ((c.rot || 0) + 90 + angle + 360) % 360;
+    if (c.rot === 0) c.rot = 0;
+    persist();
+  }
+  rotState = null;
+  document.body.style.userSelect = '';
+  document.body.style.cursor = '';
+  render();
+}
+
+document.addEventListener('pointermove', onRotateMove);
+document.addEventListener('pointerup', endRotate);
+document.addEventListener('pointercancel', endRotate);
+
+/* ============ ИЗМЕНЕНИЕ РАЗМЕРА (как окно Windows) ============ */
+
+var resizeState = null;
+
+function startResize(el, c, e) {
+  e.preventDefault();
+  e.stopPropagation(); // не начинать перетаскивание карточки
+  // offsetWidth/Height — реальный размер, без учёта поворота и масштаба доски.
+  // getBoundingClientRect() у повёрнутой карточки даёт габарит, и от него размер «убегал».
+  resizeState = {
+    id: c.id,
+    el: el,
+    startX: e.clientX,
+    startY: e.clientY,
+    startW: el.offsetWidth,
+    startH: el.offsetHeight,
+    rot: c.rot || 0
+  };
+  document.body.style.userSelect = 'none';
+  document.body.style.cursor = 'nwse-resize';
+}
+
+// смещение мыши переводим в оси самой карточки: у повёрнутой тянем по её сторонам, а не по экрану
+function resizeDelta(e) {
+  var dx = (e.clientX - resizeState.startX) / (zoom || 1);
+  var dy = (e.clientY - resizeState.startY) / (zoom || 1);
+  var a = (resizeState.rot || 0) * Math.PI / 180;
+  return {
+    dx: dx * Math.cos(a) + dy * Math.sin(a),
+    dy: -dx * Math.sin(a) + dy * Math.cos(a)
+  };
+}
+
+function onResizeMove(e) {
+  if (!resizeState) return;
+  var d = resizeDelta(e);
+  var w = Math.max(120, Math.round(resizeState.startW + d.dx));
+  var h = Math.max(60, Math.round(resizeState.startH + d.dy));
+  resizeState.el.style.width = w + 'px';
+  resizeState.el.style.height = h + 'px';
+}
+
+function endResize(e) {
+  if (!resizeState) return;
+  var c = STORE.cards.find(function(x) { return x.id === resizeState.id; });
+  if (c) {
+    var d = resizeDelta(e);
+    c.w = Math.max(120, Math.round(resizeState.startW + d.dx));
+    c.h = Math.max(60, Math.round(resizeState.startH + d.dy));
+    persist();
+  }
+  resizeState = null;
+  document.body.style.userSelect = '';
+  document.body.style.cursor = '';
+  render();
+}
+
+document.addEventListener('pointermove', onResizeMove);
+document.addEventListener('pointerup', endResize);
+document.addEventListener('pointercancel', endResize);
+
+function moveCard(id, stage, clientX, clientY) {
+  var c = STORE.cards.find(function(x) { return x.id === id; });
+  if (!c) return;
+  c.stage = stage;
+  var rect = boardRect();
+  c.x = Math.round(clientX - rect.left - 8);
+  c.y = Math.round(clientY - rect.top - 8);
+  persist();
+  render();
+}
+
+/* ============ МОДАЛКА ============ */
+
+function openAdd() {
+  var stages = getStages();
+  var col = columnStages(stages)[0] || stages[0];
+  openAddWithStage(col.name);
+}
+function openAddWithStage(stageName) {
+  editingId = null;
+  document.getElementById('modal-title').textContent = 'Новая задача';
+  renderItemRows([{task: '', notes: '', hours: 0}]);
+  document.getElementById('f-name').value = '';
+  document.getElementById('f-manager').value = '';
+  fillStageSelect();
+  document.getElementById('f-stage').value = stageName;
+  document.getElementById('f-deadline').value = '';
+  document.getElementById('f-deadline-time').value = '';
+  document.getElementById('f-call').value = '';
+  document.getElementById('f-call-time').value = '';
+  document.getElementById('modal-overlay').classList.add('open');
+  document.getElementById('f-name').focus();
+}
+function openEdit(c) {
+  editingId = c.id;
+  document.getElementById('modal-title').textContent = (c.items && c.items.length > 1)
+    ? 'Изменить — задач ' + c.items.length
+    : 'Изменить';
+  document.getElementById('f-name').value = c.name;
+  renderItemRows((c.items || []).map(function(it) {
+    return {task: it.task || '', notes: it.notes || '', hours: it.hours || 0};
+  }));
+  fillStageSelect();
+  document.getElementById('f-stage').value = getStages().some(function(s) { return s.name === c.stage; }) ? c.stage : getStages()[0].name;
+  var dl = splitDT(c.deadline);
+  document.getElementById('f-deadline').value = parseDDMMYYYY(dl.date) || '';
+  document.getElementById('f-deadline-time').value = dl.time;
+  var cl = splitDT(c.call);
+  document.getElementById('f-call').value = parseDDMMYYYY(cl.date) || '';
+  document.getElementById('f-call-time').value = cl.time;
+  document.getElementById('f-manager').value = c.manager || '';
+  document.getElementById('modal-overlay').classList.add('open');
+}
+function closeModal() {
+  document.getElementById('modal-overlay').classList.remove('open');
+  hideSuggest('suggest-company');
+  hideSuggest('suggest-manager');
+}
+
+function saveCard() {
+  var name = document.getElementById('f-name').value.trim();
+  if (!name) { toast('Укажи название клиента'); return; }
+  var manager = document.getElementById('f-manager').value.trim();
+  var dlDate = document.getElementById('f-deadline').value;
+  var dlTime = document.getElementById('f-deadline-time').value;
+  var clDate = document.getElementById('f-call').value;
+  var clTime = document.getElementById('f-call-time').value;
+  var deadline = dlDate ? fmt(dlDate) + (dlTime ? ' ' + dlTime : '') : '';
+  var call = clDate ? fmt(clDate) + (clTime ? ' ' + clTime : '') : '';
+  var card = {
+    id: editingId || Date.now(),
+    name: name,
+    items: collectItemRows(),
+    stage: document.getElementById('f-stage').value,
+    deadline: deadline,
+    call: call,
+    manager: manager
+  };
+  if (editingId) {
+    var idx = STORE.cards.findIndex(function(c) { return c.id === editingId; });
+    if (idx >= 0) {
+      var old = STORE.cards[idx];
+      card.x = old.x; card.y = old.y;
+      // размер, поворот и метки внимания при правке не теряем
+      ['w', 'h', 'rot', 'att', 'z'].forEach(function(k) {
+        if (old[k] !== undefined) card[k] = old[k];
+      });
+      STORE.cards[idx] = card;
+    }
+  } else {
+    var pos = defaultPos(card);
+    card.x = pos.x; card.y = pos.y;
+    STORE.cards.push(card);
+  }
+  if (name && !getCompany(name)) STORE.companies.push({name: name, sticker: ''});
+  if (manager && STORE.managers.indexOf(manager) < 0) STORE.managers.push(manager);
+  persist();
+  closeModal();
+  initAutocompleteAll();
+  render();
+  toast('Сохранено');
+}
+
+function removeCard(id) {
+  if (!confirm('Удалить задачу?')) return;
+  STORE.cards = STORE.cards.filter(function(c) { return c.id !== id; });
+  persist();
+  render();
+  toast('Удалено');
+}
+
+/* ============ АВТОДОПОЛНЕНИЕ ============ */
+
+function initAutocomplete(inputId, suggestId, list, onPick) {
+  var input = document.getElementById(inputId);
+  var box = document.getElementById(suggestId);
+  input.addEventListener('input', function() {
+    var v = input.value.trim().toLowerCase();
+    box.innerHTML = '';
+    if (!v) { box.classList.remove('open'); return; }
+    var matches = list.filter(function(item) { return item.toLowerCase().indexOf(v) === 0; });
+    var any = false;
+    matches.slice(0, 8).forEach(function(item) {
+      any = true;
+      var d = document.createElement('div');
+      d.textContent = item;
+      d.onclick = function() {
+        input.value = item;
+        box.classList.remove('open');
+        if (onPick) onPick(item);
+      };
+      box.appendChild(d);
+    });
+    var known = list.some(function(item) { return item.toLowerCase() === input.value.trim().toLowerCase(); });
+    if (!known && input.value.trim()) {
+      any = true;
+      var n = document.createElement('div');
+      n.className = 'new';
+      n.textContent = 'Добавить «' + input.value.trim() + '»';
+      n.onclick = function() {
+        box.classList.remove('open');
+        if (onPick) onPick(input.value.trim());
+      };
+      box.appendChild(n);
+    }
+    if (any) box.classList.add('open'); else box.classList.remove('open');
+  });
+  input.addEventListener('blur', function() {
+    setTimeout(function() { box.classList.remove('open'); }, 200);
+  });
+  input.addEventListener('keydown', function(e) {
+    if (e.key === 'Enter' && box.classList.contains('open')) {
+      var first = box.querySelector('div');
+      if (first) first.click();
+      e.preventDefault();
+    }
+  });
+}
+function hideSuggest(id) {
+  var box = document.getElementById(id);
+  if (box) box.classList.remove('open');
+}
+function initAutocompleteAll() {
+  normCompanies();
+  initAutocomplete('f-name', 'suggest-company', STORE.companies.map(function(c) { return c.name; }), function(name) {
+    if (!getCompany(name)) {
+      STORE.companies.push({name: name, sticker: ''});
+      persist();
+    }
+  });
+  initAutocomplete('f-manager', 'suggest-manager', STORE.managers, function(mgr) {
+    if (STORE.managers.indexOf(mgr) < 0) STORE.managers.push(mgr);
+    persist();
+  });
+}
+
+/* ============ БИТРИКС24 ============ */
+
+// Подтянуть задачи из Б24 в файл доски. Сама страница в Б24 не ходит:
+// запрос идёт в приложение, оно читает вебхук и вливает задачи в JSON.
+function b24Pull() {
+  toast('Б24: читаю задачи…');
+  fetch('/api/b24/pull', { method: 'POST' })
+    .then(function(r) { return r.json(); })
+    .then(function(j) {
+      if (!j || !j.ok) { toast('Б24: ' + ((j && j.error) || 'ошибка')); return; }
+      return fetch('/api/store', { cache: 'no-store' })
+        .then(function(r) { return r.json(); })
+        .then(function(s) {
+          if (s && s.rev) {
+            API_REV = s.rev;
+            applyStoreData(s.store);
+            initAutocompleteAll();
+            initTimeSliders();
+            fillStageSelect();
+            renderCompaniesList();
+            render();
+          }
+          toast('Б24: новых ' + j.added + ', обновлено ' + j.updated + ', всего ' + j.total);
+        });
+    })
+    .catch(function(e) { toast('Б24: ' + e); });
+}
+
+/* ============ ТОСТ ============ */
+
+function toast(msg) {
+  var t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  setTimeout(function() { t.classList.remove('show'); }, 2600);
+}
+
+/* ============ ПОЛЗУНОК ВРЕМЕНИ ============ */
+
+// Превращает input[type=time] в ползунок по суткам 00:00–24:00.
+// Сам input остаётся в разметке (скрытый) — .value читается и пишется как раньше.
+function initTimeSliders() {
+  document.querySelectorAll('input[type="time"]').forEach(function(inp) {
+    if (inp.dataset.tsInit) return;
+    inp.dataset.tsInit = '1';
+
+    var wrap = document.createElement('div');
+    wrap.className = 'ts';
+    wrap.innerHTML =
+      '<div class="ts-top">' +
+        '<span class="ts-val empty">—:—</span>' +
+        '<div class="ts-btns">' +
+          '<button type="button" data-d="-10">−10</button>' +
+          '<button type="button" data-d="-5">−5</button>' +
+          '<button type="button" data-d="-1">−1</button>' +
+          '<button type="button" data-d="1">+1</button>' +
+          '<button type="button" data-d="5">+5</button>' +
+          '<button type="button" data-d="10">+10</button>' +
+          '<button type="button" class="ts-clear" title="Убрать время">×</button>' +
+        '</div>' +
+      '</div>' +
+      '<input type="range" class="ts-range" min="0" max="1439" step="1">' +
+      '<div class="ts-scale"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>';
+
+    inp.parentNode.insertBefore(wrap, inp.nextSibling);
+    inp.style.display = 'none';
+
+    var valEl = wrap.querySelector('.ts-val');
+    var range = wrap.querySelector('.ts-range');
+    var _v = inp.value || '';
+
+    function toMin(str) {
+      var m = /^(\d{1,2}):(\d{2})$/.exec(String(str || '').trim());
+      if (!m) return null;
+      var h = parseInt(m[1], 10), mi = parseInt(m[2], 10);
+      if (h > 23 || mi > 59) return null;
+      return h * 60 + mi;
+    }
+    function toStr(min) {
+      min = Math.max(0, Math.min(1439, Math.round(min)));
+      var h = Math.floor(min / 60), mi = min % 60;
+      return ('0' + h).slice(-2) + ':' + ('0' + mi).slice(-2);
+    }
+    function paint() {
+      var min = toMin(_v);
+      var pos = (min === null) ? 540 : min;   // не задано — ползунок стоит на 09:00
+      range.value = pos;
+      var p = (pos / 1439 * 100).toFixed(2);
+      range.style.background =
+        'linear-gradient(90deg, var(--accent) 0%, var(--accent) ' + p + '%, #334155 ' + p + '%, #334155 100%)';
+      valEl.textContent = (min === null) ? '—:—' : toStr(min);
+      valEl.classList.toggle('empty', min === null);
+    }
+    function setVal(v) {
+      var min = toMin(v);
+      _v = (min === null) ? '' : toStr(min);
+      paint();
+    }
+
+    paint();
+
+    // перехват .value: открытие карточки на правку само двигает ползунок
+    Object.defineProperty(inp, 'value', {
+      configurable: true,
+      get: function() { return _v; },
+      set: function(x) { setVal(x); }
+    });
+
+    range.addEventListener('input', function() {
+      setVal(toStr(parseInt(range.value, 10)));
+    });
+    wrap.querySelectorAll('.ts-btns button[data-d]').forEach(function(b) {
+      b.addEventListener('click', function() {
+        var cur = toMin(_v);
+        if (cur === null) cur = 540;
+        setVal(toStr(cur + parseInt(b.dataset.d, 10)));
+      });
+    });
+    wrap.querySelector('.ts-clear').addEventListener('click', function() {
+      setVal('');
+    });
+  });
+}
+
+init();
+</script>
+</body>
+</html>

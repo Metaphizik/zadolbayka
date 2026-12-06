@@ -104,6 +104,15 @@ fn handle(mut s: TcpStream, ctx: Ctx) -> std::io::Result<()> {
         }
         ("GET", "/api/store") => serve_store(&mut s, &ctx),
         ("POST", "/api/store") | ("PUT", "/api/store") => save_store(&mut s, &ctx, &body),
+        // Подтянуть задачи из Битрикс24. Только чтение из Б24, запись — в файл канбана.
+        ("POST", "/api/b24/pull") => {
+            let p = path_of(&ctx.crm);
+            let payload = match crate::b24::pull(&p) {
+                Ok(stats) => stats.to_json().to_string(),
+                Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json_str(&e)),
+            };
+            respond(&mut s, 200, "application/json; charset=utf-8", &payload)
+        }
         ("OPTIONS", _) => respond(&mut s, 204, "text/plain", ""),
         _ => respond(&mut s, 404, "text/plain; charset=utf-8", "не найдено"),
     }
