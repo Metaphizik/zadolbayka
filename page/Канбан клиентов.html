@@ -589,6 +589,7 @@
 <div class="topbar">
   <button class="btn" onclick="openAdd()">+ Задача</button>
   <button class="btn ghost" onclick="b24Pull()" title="Подтянуть задачи из Битрикс24 (только чтение)">⇣ Б24</button>
+  <button class="btn ghost" onclick="b24Writeoff()" title="Списать часы месяца в Битрикс24">⇥ Списать</button>
   <button class="btn ghost" onclick="packBoard()" title="Разложить карточки в стадиях без дыр">📐 Уложить</button>
   <button class="btn ghost" onclick="openStagesModal()" title="Настройки: стадии, организации, вид">⚙</button>
   <span id="api-state" style="font-size:11px;color:var(--muted);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
@@ -3531,22 +3532,45 @@ function b24Pull() {
     .then(function(r) { return r.json(); })
     .then(function(j) {
       if (!j || !j.ok) { toast('Б24: ' + ((j && j.error) || 'ошибка')); return; }
-      return fetch('/api/store', { cache: 'no-store' })
-        .then(function(r) { return r.json(); })
-        .then(function(s) {
-          if (s && s.rev) {
-            API_REV = s.rev;
-            applyStoreData(s.store);
-            initAutocompleteAll();
-            initTimeSliders();
-            fillStageSelect();
-            renderCompaniesList();
-            render();
-          }
-          toast('Б24: новых ' + j.added + ', обновлено ' + j.updated + ', всего ' + j.total);
-        });
+      return b24Reload().then(function() {
+        toast('Б24: новых ' + j.added + ', обновлено ' + j.updated + ', всего ' + j.total);
+      });
     })
     .catch(function(e) { toast('Б24: ' + e); });
+}
+
+// Списать часы месяца в Б24. Пишет только приложение и только если запись разрешена.
+function b24Writeoff() {
+  if (!confirm('Списать часы месяца в Битрикс24?\n\nЗаписи часов уйдут в задачи Б24, ' +
+               'на доске появится отметка «written». Повторно ничего не задвоится.')) return;
+  toast('Б24: списываю часы…');
+  fetch('/api/b24/writeoff', { method: 'POST' })
+    .then(function(r) { return r.json(); })
+    .then(function(j) {
+      if (!j || !j.ok) { toast('Б24: ' + ((j && j.error) || 'ошибка')); return; }
+      return b24Reload().then(function() {
+        toast('Б24: списано задач ' + j.written + ', пропущено ' + j.skipped +
+              ', ' + j.hours + ' ч за ' + j.period);
+      });
+    })
+    .catch(function(e) { toast('Б24: ' + e); });
+}
+
+// Перечитать файл доски после операций с Б24.
+function b24Reload() {
+  return fetch('/api/store', { cache: 'no-store' })
+    .then(function(r) { return r.json(); })
+    .then(function(s) {
+      if (s && s.rev) {
+        API_REV = s.rev;
+        applyStoreData(s.store);
+        initAutocompleteAll();
+        initTimeSliders();
+        fillStageSelect();
+        renderCompaniesList();
+        render();
+      }
+    });
 }
 
 /* ============ ТОСТ ============ */

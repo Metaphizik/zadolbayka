@@ -133,6 +133,186 @@ fn take(s: &str, n: usize) -> String {
         .replace('\n', " ")
 }
 
+// ---------------------------------------------------------------- списание месяца
+
+/// Списать часы месяца в Б24: одна запись `task.elapseditem.add` на задачу.
+///
+/// Куда писать:
+/// - у пункта есть `b24` — в его задачу;
+/// - пункт месячной карточки без своего id — в `card.b24_month_task`.
+///
+/// Повторный запуск безопасен: у пункта стоит `written` = период.
+/// Запись в живой Б24 разрешена только при `b24_write: true`; иначе — только мок.
+pub fn writeoff(crm_path: &Path, period: &str) -> Result<Value, String> {
+    let st = Settings::load();
+    if !st.b24_mock && !st.b24_write {
+        return Err("запись в Б24 выключена: b24_write=false".into());
+    }
+    let base = if st.b24_mock {
+        st.b24_mock_base.clone()
+    } else {
+        st.b24_base.clone()
+    };
+    if base.trim().is_empty() {
+        return Err("не задан адрес Битрикса: b24_base в settings.json".into());
+    }
+
+    let mut last = String::new();
+    for _ in 0..3 {
+        match writeoff_once(crm_path, period, &base, &st) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if !e.contains("менялся") {
+                    return Err(e);
+                }
+                last = e;
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+            }
+        }
+    }
+    Err(last)
+}
+
+fn writeoff_once(
+    path: &Path,
+    period: &str,
+    base: &str,
+    st: &Settings,
+) -> Result<Value, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("файл канбана не читается: {e}"))?;
+    let mut v: Value =
+        serde_json::from_str(&text).map_err(|e| format!("файл канбана не разобрался: {e}"))?;
+
+    if let Ok(meta) = std::fs::metadata(path) {
+        if let Ok(modified) = meta.modified() {
+            if let Ok(age) = modified.elapsed() {
+                if age.as_secs() < 2 {
+                    return Err(format!(
+                        "файл канбана менялся {} с назад — повторите через пару секунд",
+                        age.as_secs()
+                    ));
+                }
+            }
+        }
+    }
+
+    let cards = v
+        .get_mut("cards")
+        .and_then(|c| c.as_array_mut())
+        .ok_or("в файле канбана нет списка cards")?;
+
+    let mut done = 0usize;
+    let mut skipped = 0usize;
+    let mut seconds = 0i64;
+
+    for card in cards.iter_mut() {
+        let month_task = card
+            .get("b24_month_task")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string());
+        let items = match card.get_mut("items").and_then(|i| i.as_array_mut()) {
+            Some(items) => items,
+            None => continue,
+        };
+        for item in items.iter_mut() {
+            let fact = item.get("fact").and_then(|f| f.as_f64()).unwrap_or(0.0);
+            if fact <= 0.0 {
+                continue;
+            }
+            if item.get("written").and_then(|w| w.as_str()) == Some(period) {
+                continue;
+            }
+            let target = item
+                .get("b24")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| month_task.clone());
+            let Some(task_id) = target else {
+                skipped += 1;
+                continue;
+            };
+
+            let secs = (fact * 3600.0).round() as i64;
+            let params = json!({
+                "TASK_ID": task_id,
+                "USER_ID": st.b24_user_id,
+                "SECONDS": secs,
+                "COMMENT": comment_for(item, period),
+                "DATE_START": date_start(item),
+            });
+            let r = call(base, "task.elapseditem.add", &params)?;
+            let eid = r
+                .get("result")
+                .and_then(|x| x.get("id"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            item["written"] = json!(period);
+            item["elapsed_id"] = eid;
+            done += 1;
+            seconds += secs;
+        }
+    }
+
+    if done > 0 {
+        let bak = path.with_extension("json.bak");
+        let _ = std::fs::copy(path, bak);
+        let tmp = path.with_extension("json.tmp");
+        let out = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, out).map_err(|e| format!("не записалось: {e}"))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("не переименовалось: {e}"))?;
+    }
+
+    Ok(json!({
+        "ok": true,
+        "period": period,
+        "written": done,
+        "skipped": skipped,
+        "hours": (seconds as f64) / 3600.0,
+    }))
+}
+
+/// Комментарий к записи часов: заголовок задачи и журнал приходов.
+fn comment_for(item: &Value, period: &str) -> String {
+    let mut s = format!(
+        "Списание {period}: {}",
+        item.get("task").and_then(|t| t.as_str()).unwrap_or("")
+    );
+    if let Some(log) = item.get("log").and_then(|l| l.as_array()) {
+        for r in log {
+            let date = r.get("date").and_then(|d| d.as_str()).unwrap_or("");
+            let hours = r.get("hours").and_then(|h| h.as_f64()).unwrap_or(0.0);
+            let note = r.get("note").and_then(|n| n.as_str()).unwrap_or("");
+            if date.is_empty() && hours == 0.0 {
+                continue;
+            }
+            s.push_str(&format!("\n{date} — {hours} ч"));
+            if !note.is_empty() {
+                s.push_str(&format!(": {note}"));
+            }
+        }
+    }
+    s
+}
+
+/// Дата начала работ для Б24: из последнего прихода журнала, иначе сейчас.
+fn date_start(item: &Value) -> String {
+    let raw = item
+        .get("log")
+        .and_then(|l| l.as_array())
+        .and_then(|l| l.last())
+        .and_then(|r| r.get("date"))
+        .and_then(|d| d.as_str())
+        .unwrap_or("");
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M") {
+        use chrono::TimeZone;
+        if let Some(dt) = chrono::Local.from_local_datetime(&naive).single() {
+            return dt.to_rfc3339();
+        }
+    }
+    chrono::Local::now().to_rfc3339()
+}
+
+
 // ---------------------------------------------------------------- разбор имени
 
 /// Месяцы, упомянутые в названии задачи. Русские корни и числовые формы.

@@ -542,6 +542,27 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // Служебный режим: списать часы месяца в Б24 (по умолчанию только мок).
+    if std::env::args().any(|a| a == "--b24-writeoff") {
+        let Some(path) = st.crm_path.clone() else {
+            say("в настройках не указан файл канбана");
+            return Ok(());
+        };
+        let args: Vec<String> = std::env::args().collect();
+        let period = args
+            .iter()
+            .position(|a| a == "--b24-writeoff")
+            .and_then(|i| args.get(i + 1))
+            .filter(|s| s.len() == 7 && s.as_bytes().get(4) == Some(&b'-'))
+            .cloned()
+            .unwrap_or_else(|| Local::now().format("%Y-%m").to_string());
+        match b24::writeoff(std::path::Path::new(&path), &period) {
+            Ok(v) => say(&format!("Б24 списание {period}: {v}")),
+            Err(e) => say(&format!("Б24 списание: ошибка: {e}")),
+        }
+        return Ok(());
+    }
+
     // Служебный режим: только сервер канбана, без окна и без мьютекса.
     // Для проверок страницы и ручек на стенде, когда основное приложение уже запущено.
     if std::env::args().any(|a| a == "--serve") {

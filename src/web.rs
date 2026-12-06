@@ -113,6 +113,16 @@ fn handle(mut s: TcpStream, ctx: Ctx) -> std::io::Result<()> {
             };
             respond(&mut s, 200, "application/json; charset=utf-8", &payload)
         }
+        // Списать часы месяца в Б24. По умолчанию разрешено только на моке.
+        ("POST", "/api/b24/writeoff") => {
+            let p = path_of(&ctx.crm);
+            let period = chrono::Local::now().format("%Y-%m").to_string();
+            let payload = match crate::b24::writeoff(&p, &period) {
+                Ok(v) => v.to_string(),
+                Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json_str(&e)),
+            };
+            respond(&mut s, 200, "application/json; charset=utf-8", &payload)
+        }
         ("OPTIONS", _) => respond(&mut s, 204, "text/plain", ""),
         _ => respond(&mut s, 404, "text/plain; charset=utf-8", "не найдено"),
     }
