@@ -144,6 +144,10 @@ pub fn mic_busy() -> bool {
 /// Один экземпляр на пользователя. Второй процесс делит настройки и порт
 /// канбана — окна начинают затирать позицию друг другу.
 pub fn single_instance() -> bool {
+    // тестовый режим: ZDB_MULTI=1 разрешает второй экземпляр рядом
+    if std::env::var("ZDB_MULTI").ok().as_deref() == Some("1") {
+        return true;
+    }
     use windows::core::w;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;

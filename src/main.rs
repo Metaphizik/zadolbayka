@@ -7,6 +7,9 @@ mod crm;
 mod crm;
 #[cfg(feature = "kanban")]
 mod b24;
+#[cfg(not(feature = "kanban"))]
+#[path = "b24_lite.rs"]
+mod b24;
 #[cfg(feature = "kanban")]
 mod http;
 mod settings;
@@ -763,6 +766,17 @@ struct App {
     /// Занят ли микрофон (обновляется раз в 2 секунды).
     mic_busy: bool,
     mic_tick: Instant,
+    /// Где кругляш стоял до раскрытия формы: туда и вернёмся.
+    home_pos: Option<egui::Pos2>,
+    /// Автотест: нажатие «Записать» без мыши (ZDB_AUTO=1).
+    auto_done: bool,
+    /// Автотест: когда открыли форму (чтобы потом закрыть её сами).
+    auto_at: Option<Instant>,
+    /// Последняя записанная в журнал позиция окна (ZDB_LOG=1).
+    log_rect: Option<(i32, i32, i32, i32)>,
+    /// Сколько ещё кадров держать окно на месте кругляша после раскрытия формы:
+    /// размер окна меняется не сразу, и egui сдвигает окно от центра.
+    place_hold: u8,
     /// Тестовый показ напоминания из настроек: не гаснет по времени.
     nudge_test: bool,
     /// Флаг для фонового потока: сейчас мигает напоминание (частые кадры).
@@ -877,6 +891,11 @@ impl App {
             since_text: String::new(),
             internal: false,
             jump_home: None,
+            home_pos: None,
+            auto_done: false,
+            auto_at: None,
+            log_rect: None,
+            place_hold: 0,
             nudge_test: false,
             last_jump: Instant::now(),
             mic_busy: false,
@@ -1235,11 +1254,14 @@ impl App {
         // Во время напоминания окно стоит в центре экрана, поэтому правильное
         // место — jump_home (куда плашка прыгнула изначально).
         if prev == View::Badge && v != View::Badge {
-            self.badge_pos = self
+            let home = self
                 .jump_home
                 .take()
                 .or(self.badge_pos)
                 .or_else(|| ctx.input(|i| i.viewport().outer_rect.map(|r| r.min)));
+            // home_pos — куда вернуть кругляш; badge_pos — от чего раскрывать форму
+            self.home_pos = home;
+            self.badge_pos = home;
         }
         // размер формы, до которого дотянули руками — запоминаем на будущее
         if prev == View::Panel && v != View::Panel {
@@ -1274,7 +1296,8 @@ impl App {
         }
 
         if v == View::Badge {
-            if let Some(p) = self.badge_pos.take() {
+            // кругляш возвращается ровно туда, где стоял до формы
+            if let Some(p) = self.home_pos.take().or(self.badge_pos.take()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(p));
             }
         } else {
@@ -1285,6 +1308,8 @@ impl App {
             match base {
                 Some(b) => {
                     let p = self.fit_pos(ctx, b, size);
+                    self.badge_pos = Some(p);
+                    self.place_hold = 10;
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(p));
                 }
                 None => self.place_within_monitor(ctx, size),
@@ -2436,6 +2461,10 @@ impl App {
                     self.nudging = true;
                     self.nudge_test = true;
                     self.nudge_at = Instant::now();
+                    let size = self.badge_size();
+                    self.last_size = Vec2::ZERO;
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
                     self.nudge_flag.store(true, Ordering::Relaxed);
                     self.last_activity = Instant::now();
                 }
@@ -2657,8 +2686,96 @@ impl eframe::App for App {
             self.recalc_sum();
         }
 
+        // окно только что сменило размер: egui мог сдвинуть его от центра —
+        // возвращаем на место кругляша, пока размер не устоялся
+        if self.place_hold > 0 && self.view != View::Badge {
+            self.place_hold -= 1;
+            if let Some(p) = self.badge_pos {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::OuterPosition(p));
+            }
+        }
+
+        // тест: ZDB_NUDGE=1 — показать напоминание сразу после запуска
+        if !self.auto_done
+            && !self.nudge_test
+            && !self.nudging
+            && std::env::var("ZDB_NUDGE").is_ok()
+        {
+            self.nudging = true;
+            self.nudge_test = true;
+            self.nudge_at = Instant::now();
+            let size = self.badge_size();
+            self.last_size = Vec2::ZERO;
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            self.nudge_flag.store(true, Ordering::Relaxed);
+        }
+
         // режим «спроси, что делал»
         self.tick_nudge(ui.ctx());
+
+        // автотест: через 4 секунды после напоминания нажимаем «Записать» сами
+        if !self.auto_done
+            && std::env::var("ZDB_AUTO").is_ok()
+            && self.nudging
+            && self.nudge_at.elapsed().as_secs() >= 9
+        {
+            self.auto_done = true;
+            self.nudging = false;
+            self.nudge_test = false;
+            self.edit_id = None;
+            self.auto_at = Some(Instant::now());
+            self.set_view(ui.ctx(), View::Panel);
+        }
+
+        // автотест, шаг 2: через 5 секунд закрываем форму — кругляш должен вернуться
+        if let Some(t) = self.auto_at {
+            if t.elapsed().as_secs() >= 5 && self.view == View::Panel {
+                self.auto_at = None;
+                self.set_view(ui.ctx(), View::Badge);
+            }
+        }
+
+        // журнал позиций окна: меняется — пишем строку
+        if std::env::var("ZDB_LOG").is_ok() {
+            if let Some(r) = ui.ctx().input(|i| i.viewport().outer_rect) {
+                let cur = (
+                    r.min.x as i32,
+                    r.min.y as i32,
+                    r.width() as i32,
+                    r.height() as i32,
+                );
+                if self.log_rect != Some(cur) {
+                    self.log_rect = Some(cur);
+                    let vname = match self.view {
+                        View::Badge => "Badge",
+                        View::Panel => "Panel",
+                        View::Settings => "Settings",
+                        _ => "Other",
+                    };
+                    let line = format!(
+                        "{:?} view={} nudging={} badge={:?} jump={:?} hold={} rect={:?}
+",
+                        Local::now().format("%H:%M:%S"),
+                        vname,
+                        self.nudging,
+                        self.badge_pos.map(|p| (p.x as i32, p.y as i32)),
+                        self.jump_home.map(|p| (p.x as i32, p.y as i32)),
+                        self.place_hold,
+                        cur
+                    );
+                    use std::io::Write as _;
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("pos.log")
+                    {
+                        let _ = f.write_all(line.as_bytes());
+                    }
+                }
+            }
+        }
 
         // позицию кругляша помним между запусками (пока он на своём месте, не в форме)
         if self.view == View::Badge && self.pos_tick.elapsed().as_secs() >= 5 {
