@@ -86,9 +86,16 @@ pub struct Settings {
     /// Какие статусы задач читаем. 5 «выполнено» и 6 «отложено» сюда не входят.
     #[serde(default = "default_b24_statuses")]
     pub b24_statuses: Vec<i64>,
+    /// Стадии канбана Б24 (STAGE_ID), из которых читаем. Не пусто — фильтр по
+    /// стадиям вместо статусов: «Оценка» = 7, «Выполнено» = 9 и т.д.
+    #[serde(default)]
+    pub b24_stages: Vec<i64>,
     /// Постоянные клиенты: у них месячные задачи.
     #[serde(default = "default_b24_clients")]
     pub b24_clients: Vec<String>,
+    /// Задачи Б24, которые не тянем на доску никогда (мусор, дубли): их ID.
+    #[serde(default)]
+    pub b24_skip: Vec<String>,
     /// Разрешить запись в живой Б24 (списание часов, статусы). По умолчанию нет.
     #[serde(default)]
     pub b24_write: bool,
@@ -181,7 +188,9 @@ impl Default for Settings {
             b24_group_id: 1,
             b24_user_id: 12,
             b24_statuses: default_b24_statuses(),
+            b24_stages: Vec::new(),
             b24_clients: default_b24_clients(),
+            b24_skip: Vec::new(),
             b24_write: false,
         }
     }

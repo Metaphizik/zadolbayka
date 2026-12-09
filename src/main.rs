@@ -744,7 +744,8 @@ struct App {
     /// Когда сумма пересчитывалась — чтобы не читать файл каждый кадр.
     sum_tick: Instant,
     /// Когда была последняя запись (для режима «спроси, что делал»).
-    last_activity: Instant,
+    /// Храним календарное время: простой считаем по рабочим часам, а не по стенным.
+    last_activity: chrono::DateTime<Local>,
     /// Сейчас мигает напоминание и ждём отписки.
     nudging: bool,
     /// Когда показали напоминание (для повтора через 15 минут).
@@ -781,6 +782,26 @@ struct App {
     nudge_test: bool,
     /// Флаг для фонового потока: сейчас мигает напоминание (частые кадры).
     nudge_flag: Arc<AtomicBool>,
+}
+
+/// Сколько рабочих минут прошло с последней записи.
+/// Ночь и всё до 09:00 не считаются: если последняя запись была вчера,
+/// отсчёт начинается сегодняшних 09:00. После 18:00 напоминание не показываем
+/// вовсе, поэтому счётчик обнуляется и следующий день стартует с 09:00.
+fn working_idle_minutes(last: chrono::DateTime<Local>, now: chrono::DateTime<Local>) -> i64 {
+    use chrono::{Datelike, NaiveDate, TimeZone};
+
+    let nine = NaiveDate::from_ymd_opt(now.year(), now.month(), now.day())
+        .and_then(|d| d.and_hms_opt(9, 0, 0))
+        .and_then(|n| Local.from_local_datetime(&n).single())
+        .unwrap_or(now);
+    let start = if last > nine { last } else { nine };
+    let secs = now.timestamp() - start.timestamp();
+    if secs <= 0 {
+        0
+    } else {
+        secs / 60
+    }
 }
 
 impl App {
@@ -882,7 +903,7 @@ impl App {
             plan_norm: 0,
             plan_fact: 0,
             sum_tick: Instant::now(),
-            last_activity: Instant::now(),
+            last_activity: Local::now(),
             nudging: false,
             nudge_at: Instant::now(),
             snooze_until: None,
@@ -1056,7 +1077,7 @@ impl App {
         }
 
         if !self.nudging {
-            if self.last_activity.elapsed().as_secs() >= period * 60 {
+            if working_idle_minutes(self.last_activity, now) >= period as i64 {
                 self.nudging = true;
                 self.nudge_at = Instant::now();
                 let size = self.badge_size();
@@ -1210,7 +1231,7 @@ impl App {
         }
         self.what.clear();
         self.edit_id = None;
-        self.last_activity = Instant::now();
+        self.last_activity = Local::now();
         self.nudging = false;
         self.refresh();
         if KANBAN {
@@ -1401,7 +1422,7 @@ impl App {
         self.running = Some(Instant::now());
         self.edit_id = None;
         self.what.clear();
-        self.last_activity = Instant::now();
+        self.last_activity = Local::now();
         self.nudging = false;
         let size = self.badge_size();
         self.last_size = Vec2::ZERO;
@@ -2466,7 +2487,7 @@ impl App {
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
                     self.nudge_flag.store(true, Ordering::Relaxed);
-                    self.last_activity = Instant::now();
+                    self.last_activity = Local::now();
                 }
                 ui.horizontal(|ui| {
                     ui.label("значок авто-задач:");
@@ -2817,6 +2838,29 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn простой_считается_по_рабочим_часам() {
+        use chrono::{NaiveDate, TimeZone};
+        fn at(y: i32, m: u32, d: u32, h: u32, min: u32) -> chrono::DateTime<Local> {
+            Local
+                .from_local_datetime(
+                    &NaiveDate::from_ymd_opt(y, m, d)
+                        .unwrap()
+                        .and_hms_opt(h, min, 0)
+                        .unwrap(),
+                )
+                .single()
+                .unwrap()
+        }
+        let now = at(2026, 12, 9, 9, 30);
+        // вчерашняя запись не тянет ночь: отсчёт с сегодняшних 09:00
+        assert_eq!(working_idle_minutes(at(2026, 12, 8, 17, 0), now), 30);
+        // раннее утро тоже не считается
+        assert_eq!(working_idle_minutes(at(2026, 12, 9, 8, 0), now), 30);
+        // запись уже в рабочее время — считаем от неё
+        assert_eq!(working_idle_minutes(at(2026, 12, 9, 9, 10), now), 20);
+    }
 
     #[test]
     fn даты_показываются_по_русски() {

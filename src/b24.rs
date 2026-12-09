@@ -21,6 +21,8 @@ pub struct Stats {
     pub added: usize,
     pub updated: usize,
     pub monthly: usize,
+    /// Сколько закрытых карточек снова стало рабочими из-за новых пунктов.
+    pub reopened: usize,
 }
 
 impl Stats {
@@ -31,6 +33,7 @@ impl Stats {
             "added": self.added,
             "updated": self.updated,
             "monthly": self.monthly,
+            "reopened": self.reopened,
         })
     }
 }
@@ -86,14 +89,20 @@ fn fetch(base: &str, st: &Settings) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     let mut start = 0usize;
     loop {
+        let mut filter = json!({ "RESPONSIBLE_ID": st.b24_user_id });
+        if st.b24_group_id > 0 {
+            filter["GROUP_ID"] = json!(st.b24_group_id);
+        }
+        if !st.b24_stages.is_empty() {
+            // Стадии канбана Б24 (STAGE_ID): «Оценка» = 7 и т.п.
+            filter["STAGE_ID"] = json!(st.b24_stages);
+        } else if !st.b24_statuses.is_empty() {
+            filter["STATUS"] = json!(st.b24_statuses);
+        }
         let params = json!({
-            "filter": {
-                "GROUP_ID": st.b24_group_id,
-                "RESPONSIBLE_ID": st.b24_user_id,
-                "STATUS": st.b24_statuses,
-            },
+            "filter": filter,
             "select": [
-                "ID", "TITLE", "DESCRIPTION", "STATUS", "DEADLINE",
+                "ID", "TITLE", "DESCRIPTION", "STATUS", "STAGE_ID", "DEADLINE",
                 "CREATED_DATE", "GROUP_ID", "RESPONSIBLE_ID"
             ],
             "start": start,
@@ -410,6 +419,18 @@ fn merge(path: &Path, tasks: &[Value], st: &Settings) -> Result<Stats, String> {
         .unwrap_or("В работе")
         .to_string();
 
+    // Куда поднимать закрытую карточку, если в неё приехал новый пункт.
+    let open_stage = v
+        .get("stages")
+        .and_then(|s| s.as_array())
+        .and_then(|a| {
+            a.iter()
+                .filter_map(|s| s.get("name").and_then(|n| n.as_str()))
+                .find(|n| *n == "В работе")
+        })
+        .unwrap_or(first_stage.as_str())
+        .to_string();
+
     let mut stats = Stats::default();
 
     let cards = v
@@ -425,7 +446,12 @@ fn merge(path: &Path, tasks: &[Value], st: &Settings) -> Result<Stats, String> {
         };
         let title = t.get("title").and_then(|x| x.as_str()).unwrap_or("");
         let status = t.get("status").cloned().unwrap_or(Value::Null);
+        let stage = t.get("stageId").cloned().unwrap_or(Value::Null);
         let deadline = t.get("deadline").and_then(|x| x.as_str()).unwrap_or("");
+        // Задачи из стоп-листа (мусор, дубли) на доску не тянем вовсе.
+        if st.b24_skip.iter().any(|s| s.trim() == id) {
+            continue;
+        }
         stats.total += 1;
 
         // Месячная задача чужого месяца (прошлый/будущий) — на доску не тащим.
@@ -442,6 +468,7 @@ fn merge(path: &Path, tasks: &[Value], st: &Settings) -> Result<Stats, String> {
                 for it in items.iter_mut() {
                     if it.get("b24").and_then(|x| x.as_str()) == Some(id.as_str()) {
                         it["b24_status"] = status.clone();
+                        it["b24_stage"] = stage.clone();
                         if !deadline.is_empty() {
                             it["b24_deadline"] = json!(deadline);
                         }
@@ -463,11 +490,15 @@ fn merge(path: &Path, tasks: &[Value], st: &Settings) -> Result<Stats, String> {
         // карточку заводим только если клиента на доске ещё нет.
         let monthly_client = is_monthly(title, &st.b24_clients);
         let (card_idx, card_name, monthly) = match &monthly_client {
-            Some(client) => (find_card(cards, client, true), client.clone(), true),
+            Some(client) => (
+                find_card(cards, client, true, Some(id.as_str())),
+                client.clone(),
+                true,
+            ),
             None => {
                 let client = client_of(title, &st.b24_clients)
                     .unwrap_or_else(|| "Без клиента".to_string());
-                (find_card(cards, &client, false), client, false)
+                (find_card(cards, &client, false, None), client, false)
             }
         };
 
@@ -491,9 +522,11 @@ fn merge(path: &Path, tasks: &[Value], st: &Settings) -> Result<Stats, String> {
 
         let card = &mut cards[idx];
         if monthly {
-            // Составной флаг не переключаем: карточка клиента могла быть обычной.
+            // Месячная задача — это сама карточка клиента, а не отдельный пункт:
+            // состав работ живёт пунктами, сводную задачу только запоминаем.
             card["b24_month_task"] = json!(id);
             stats.monthly += 1;
+            continue;
         }
         let item = json!({
             "id": format!("b24{id}"),
@@ -502,12 +535,22 @@ fn merge(path: &Path, tasks: &[Value], st: &Settings) -> Result<Stats, String> {
             "hours": 0,
             "b24": id,
             "b24_status": status,
+            "b24_stage": stage,
             "b24_deadline": deadline,
             "is_new": true,
         });
         match card.get_mut("items").and_then(|i| i.as_array_mut()) {
             Some(items) => items.push(item),
             None => card["items"] = json!([item]),
+        }
+        // Новый пункт в закрытой карточке снова делает её рабочей.
+        let closed = matches!(
+            card.get("stage").and_then(|s| s.as_str()).unwrap_or(""),
+            "Выполнено" | "Списано" | "Архив"
+        );
+        if closed {
+            card["stage"] = json!(open_stage);
+            stats.reopened += 1;
         }
         stats.added += 1;
     }
@@ -528,24 +571,71 @@ fn merge(path: &Path, tasks: &[Value], st: &Settings) -> Result<Stats, String> {
 }
 
 /// Индекс карточки клиента. Для месячной сначала ищем карточку с monthly=true.
-fn find_card(cards: &[Value], name: &str, monthly: bool) -> Option<usize> {
+fn find_card(cards: &[Value], name: &str, monthly: bool, link: Option<&str>) -> Option<usize> {
     let want = name.trim().to_lowercase();
-    if monthly {
-        for (i, c) in cards.iter().enumerate() {
-            let is_m = c.get("monthly").and_then(|m| m.as_bool()).unwrap_or(false);
-            let n = c.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_lowercase();
-            if is_m && (n == want || n.contains(&want)) {
-                return Some(i);
-            }
-        }
-    }
-    for (i, c) in cards.iter().enumerate() {
+    let item_count = |c: &Value| {
+        c.get("items").and_then(|i| i.as_array()).map(|a| a.len()).unwrap_or(0)
+    };
+    let closed = |c: &Value| {
+        matches!(
+            c.get("stage").and_then(|s| s.as_str()).unwrap_or(""),
+            "Выполнено" | "Списано" | "Архив"
+        )
+    };
+    let name_matches = |c: &Value| {
         let n = c.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_lowercase();
-        if n == want || n.contains(&want) {
+        n == want || n.contains(&want)
+    };
+
+    // Месячная задача: если карточка уже помнит эту задачу — она и есть наша.
+    if let Some(l) = link {
+        if let Some(i) = cards.iter().position(|c| {
+            c.get("b24_month_task").and_then(|x| x.as_str()) == Some(l)
+        }) {
             return Some(i);
         }
     }
-    None
+
+    // У клиента бывает несколько карточек (разные работы, а не дубли):
+    // месячную кладём в карточку с флагом monthly, иначе — в самую полную
+    // из открытых, и только потом в закрытую.
+    let mut cand: Vec<usize> = if monthly {
+        cards
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c.get("monthly").and_then(|m| m.as_bool()).unwrap_or(false) && name_matches(c)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if cand.is_empty() {
+        cand = cards
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| name_matches(c))
+            .map(|(i, _)| i)
+            .collect();
+    }
+    if monthly {
+        // Месячная работа обычно лежит в самой наполненной карточке клиента.
+        cand.sort_by_key(|&i| {
+            (
+                std::cmp::Reverse(item_count(&cards[i])),
+                closed(&cards[i]) as u8,
+            )
+        });
+    } else {
+        cand.sort_by_key(|&i| {
+            (
+                closed(&cards[i]) as u8,
+                std::cmp::Reverse(item_count(&cards[i])),
+            )
+        });
+    }
+    cand.first().copied()
 }
 
 #[cfg(test)]

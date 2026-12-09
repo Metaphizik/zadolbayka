@@ -445,6 +445,8 @@
   .item-row .ir-top { display: flex; gap: 6px; align-items: center; }
   .item-row .ir-top input.ir-task { flex: 1; min-width: 0; }
   .item-row input.ir-hours { width: 76px; flex: none; }
+  .item-row input.ir-b24 { width: 88px; flex: none; font-size: 12px; }
+  .item-row input.ir-b24.has { border-color: var(--accent); }
   .item-row .ir-del {
     background: none; border: none; color: var(--muted); cursor: pointer;
     font-size: 15px; flex: none; padding: 2px 4px; font-family: inherit;
@@ -1564,17 +1566,28 @@ function itemRowEl(it) {
   // факт и журнал приходов не теряем при правке карточки
   row._fact = Number(it.fact) || 0;
   row._log = Array.isArray(it.log) ? it.log : [];
+  // исходный пункт целиком: при сохранении вернём поля, которых нет в форме
+  row._orig = it;
   var top = document.createElement('div');
   top.className = 'ir-top';
   var task = document.createElement('input');
   task.className = 'ir-task';
-  task.placeholder = 'Что делаем';
+  task.placeholder = 'Название задачи';
   task.value = it.task || '';
   var hours = document.createElement('input');
   hours.className = 'ir-hours';
   hours.type = 'number'; hours.min = '0'; hours.max = '299'; hours.placeholder = 'часы';
   hours.title = 'Часы на эту задачу';
   hours.value = it.hours ? it.hours : '';
+  // ID задачи в Битрикс24 — можно править руками, пока сопоставление ручное
+  var b24 = document.createElement('input');
+  b24.className = 'ir-b24' + (it.b24 ? ' has' : '');
+  b24.placeholder = 'ID Б24';
+  b24.title = 'Номер задачи в Битрикс24. Пусто — задача только локальная.';
+  b24.value = it.b24 || '';
+  b24.addEventListener('input', function() {
+    b24.classList.toggle('has', b24.value.trim() !== '');
+  });
   var del = document.createElement('button');
   del.type = 'button';
   del.className = 'ir-del';
@@ -1585,10 +1598,10 @@ function itemRowEl(it) {
     row.remove();
     updateItemsTotal();
   };
-  top.appendChild(task); top.appendChild(hours); top.appendChild(del);
+  top.appendChild(task); top.appendChild(hours); top.appendChild(b24); top.appendChild(del);
   var notes = document.createElement('textarea');
   notes.className = 'ir-notes';
-  notes.placeholder = 'Комментарий к этой задаче';
+  notes.placeholder = 'Состав работ, комментарий';
   notes.value = it.notes || '';
   row.appendChild(top); row.appendChild(notes);
   task.addEventListener('input', updateItemsTotal);
@@ -1617,9 +1630,17 @@ function collectItemRows() {
     var notes = row.querySelector('.ir-notes').value.trim();
     var h = parseInt(row.querySelector('.ir-hours').value, 10);
     h = isNaN(h) ? 0 : Math.min(299, Math.max(0, h));
-    if (!task && !notes && !h) return;
+    var b24el = row.querySelector('.ir-b24');
+    var b24 = b24el ? b24el.value.trim() : '';
+    if (!task && !notes && !h && !b24) return;
     var keepId = row.dataset.id ? Number(row.dataset.id) : 0;
-    var o = {id: keepId || newItemId(), task: task, notes: notes, hours: h};
+    // остальные поля пункта (b24_status, is_new, written, elapsed_id…) не теряем
+    var o = Object.assign({}, row._orig || {});
+    o.id = keepId || newItemId();
+    o.task = task;
+    o.notes = notes;
+    o.hours = h;
+    if (b24) o.b24 = b24; else delete o.b24;
     if (row._fact) o.fact = row._fact;
     if (row._log && row._log.length) o.log = row._log;
     out.push(o);
@@ -3386,7 +3407,8 @@ function openEdit(c) {
     : 'Изменить';
   document.getElementById('f-name').value = c.name;
   renderItemRows((c.items || []).map(function(it) {
-    return {task: it.task || '', notes: it.notes || '', hours: it.hours || 0};
+    // пункт целиком: b24, b24_status, is_new, written… нужны в форме и при сохранении
+    return Object.assign({}, it, {task: it.task || '', notes: it.notes || '', hours: it.hours || 0});
   }));
   fillStageSelect();
   document.getElementById('f-stage').value = getStages().some(function(s) { return s.name === c.stage; }) ? c.stage : getStages()[0].name;
@@ -3415,10 +3437,13 @@ function saveCard() {
   var clTime = document.getElementById('f-call-time').value;
   var deadline = dlDate ? fmt(dlDate) + (dlTime ? ' ' + dlTime : '') : '';
   var call = clDate ? fmt(clDate) + (clTime ? ' ' + clTime : '') : '';
+  // Карточку открыли и сохранили — задачи просмотрены, метки «новая» снимаем
+  var items = collectItemRows();
+  items.forEach(function(it) { delete it.is_new; });
   var card = {
     id: editingId || Date.now(),
     name: name,
-    items: collectItemRows(),
+    items: items,
     stage: document.getElementById('f-stage').value,
     deadline: deadline,
     call: call,
